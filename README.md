@@ -77,10 +77,15 @@ python3 bench_turbo.py
 
 ### Verified Local Measurements
 
-Measured on an **AMD EPYC 7713** container constrained to **1 physical core / 2 SMT threads** (`sched_getaffinity` = `{75, 203}`, AVX2, no GPU/AVX-512 present in environment):
+Measured on an **AMD EPYC 7713** container constrained to **1 physical core / 2 SMT threads** (`sched_getaffinity` = `{75, 203}`, AVX2, no GPU/AVX-512 present in environment) using a **diverse, non-repeating cold-cache corpus** (repository C/C++/Python code, structured JSON logs, technical prose, numbers, and Unicode/emoji) with real external BYOV vocabularies:
 
-- `tok.encode_numpy()` (50k BYOV vocab, mixed English + Python code): **373.91M tokens/sec** (**724.6 MB/s**) at 10 KB; **383.82M tokens/sec** (**743.8 MB/s**) at 100 KB; **390.72M tokens/sec** (**757.2 MB/s**) at 1 MB; **402.38M tokens/sec** (**779.8 MB/s**) at 10 MB.
-- `tok.encode()` (`list[int]`): **213.40M tokens/sec** at 10 KB; **216.10M tokens/sec** at 100 KB; **200.69M tokens/sec** at 1 MB; **93.88M tokens/sec** at 10 MB.
-- `tok.encode_batch()`: **249.06M tokens/sec** (`batch=100`); **266.59M tokens/sec** (`batch=1000`).
+- **`cl100k_base.tiktoken` (99,557 tokens)**:
+  - `tok.encode_numpy()`: **88.10M tok/s** (10 KB), **73.10M tok/s** (100 KB), **73.14M tok/s** (**223.4 MB/s**, 1 MB), **69.44M tok/s** (**212.3 MB/s**, 10 MB).
+  - `tok.encode()`: **68.00M tok/s** (10 KB), **61.39M tok/s** (100 KB), **59.87M tok/s** (1 MB), **50.80M tok/s** (10 MB).
+  - `tok.encode_batch()`: **89.86M tok/s** (`batch=10`), **64.14M tok/s** (`batch=100`), **61.67M tok/s** (`batch=1000`).
+- **`gpt2/tokenizer.json` (50,257 tokens)**:
+  - `tok.encode_numpy()`: **117.83M tok/s** (10 KB), **103.45M tok/s** (100 KB), **102.15M tok/s** (**220.4 MB/s**, 1 MB), **94.76M tok/s** (**204.8 MB/s**, 10 MB).
+  - `tok.encode()`: **88.48M tok/s** (10 KB), **82.17M tok/s** (100 KB), **76.09M tok/s** (1 MB), **50.15M tok/s** (10 MB).
+  - `tok.encode_batch()`: **109.08M tok/s** (`batch=10`), **87.30M tok/s** (`batch=100`), **86.95M tok/s** (`batch=1000`).
 
 Note: Multi-core host targets (800M–1.20B+ tokens/sec AVX2), AVX-512, and GPU targets (H100/H200/MI300X/B200) require hardware not exposed inside this 1-core/no-GPU container.

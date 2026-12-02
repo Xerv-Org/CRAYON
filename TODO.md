@@ -24,11 +24,10 @@
 ### 3. Hyper-Focus Performance Optimization
 - [x] Fix `crayon_turbo.c` longest-match parity with space-prefixed tokens, cross-boundary contractions (`g_cross_after_word` + `g_has_space_prefix`), exact bigram-guarded parallel chunk boundaries (`pair_bits` + `split_safe` + single-thread fallback for un-splittable spans), and independent per-instance `TurboEngine` state (`crayon_turbo.Engine`) with mutex-safe pool dispatch, verified 100% against reference greedy longest-match oracle
 - [x] Fix thread scaling (`sched_getaffinity` CPU detection + dedicated per-worker `sem_t` + `SeqCst` spin/sleep protocol replacing broken shared condvar & 16-thread OpenMP cap) and contiguous slab batch allocation (`JOB_BATCH_TOK`) + 64KB stack fast path (`STACK_TOK_CAP=16384`)
-- [x] Implement 64-byte AVX2/AVX-512 block bitmask scanner, branchless `M16` masking + SSE4.2 CRC32 hashing, 16KB L1d-resident word cache + 2MB 2-way L2 word cache (with non-overlapping 64-bit key mask), `g_fast_sep_lut`, and zero-check pre-sized output buffers
-- [x] Benchmark honestly on this container (AMD EPYC 7713, pinned to **1 physical core / 2 SMT threads**, AVX2, no GPU/AVX-512):
-  - `tok.encode_numpy()`: **373.91M tokens/sec (724.6 MB/s)** at 10 KB; **383.82M tokens/sec (743.8 MB/s)** at 100 KB; **390.72M tokens/sec (757.2 MB/s)** at 1 MB; **402.38M tokens/sec (779.8 MB/s)** at 10 MB
-  - `tok.encode()` (`list[int]`): **213.40M tokens/sec** at 10 KB; **216.10M tokens/sec** at 100 KB; **200.69M tokens/sec** at 1 MB; **93.88M tokens/sec** at 10 MB
-  - `tok.encode_batch()`: **142.59M** (`batch=10`), **249.06M** (`batch=100`), **266.59M tokens/sec** (`batch=1000`)
+- [x] Implement 64-byte AVX2/AVX-512 block bitmask scanner, branchless `M16` masking + SSE4.2 CRC32 hashing, 32KB L1d-resident word cache + 2MB 2-way L2 word cache, interleaved 16-byte `DATNode` layout, 2-byte `Root2` direct prefix table, 16-bit per-node `nwc_mask` cross-boundary filter, `g_fast_sep_lut`, and zero-check pre-sized output buffers
+- [x] Benchmark honestly on this container (AMD EPYC 7713, pinned to **1 physical core / 2 SMT threads**, AVX2, no GPU/AVX-512) using a **real-world diverse cold-cache corpus** (code, JSON, technical prose, numbers, Unicode/emoji) and **real external BYOV vocabularies**:
+  - `cl100k_base.tiktoken` (99,557 tokens): `tok.encode_numpy()` **88.10M tok/s** (10 KB), **73.10M tok/s** (100 KB), **73.14M tok/s** (1 MB, 223.4 MB/s), **69.44M tok/s** (10 MB); `tok.encode()` **68.00M** (10 KB) / **59.87M** (1 MB); `tok.encode_batch()` **89.86M** (`batch=10`), **64.14M** (`batch=100`), **61.67M tok/s** (`batch=1000`)
+  - `gpt2/tokenizer.json` (50,257 tokens): `tok.encode_numpy()` **117.83M tok/s** (10 KB), **103.45M tok/s** (100 KB), **102.15M tok/s** (1 MB, 220.4 MB/s), **94.76M tok/s** (10 MB); `tok.encode()` **88.48M** (10 KB) / **76.09M** (1 MB); `tok.encode_batch()` **109.08M** (`batch=10`), **87.30M** (`batch=100`), **86.95M tok/s** (`batch=1000`)
   - Hardware note: AVX2 single-container ceiling here is bounded by 1 physical core (2 SMT threads); multi-core AVX2 (>=800M–1.20B+ tok/s), AVX-512, and GPU targets (H100/H200/MI300X/B200) require hardware not present in this environment
 
 ### 4. vLLM & SGLang Drop-In Compatibility
@@ -36,6 +35,6 @@
 - [x] Write comprehensive tests verifying BYOV, longest-match parity (including punctuation/adversarial parallel splits), multi-instance/thread safety, and vLLM/SGLang/HF protocol compliance
 
 ### 5. Final Verification & Git Push
-- [x] Run full test suite (`pytest -v`: 18/18 passed) and `bench_turbo.py` after final edit
+- [x] Run full test suite (`pytest -v`: 19/19 passed) and `bench_turbo.py` after final edit
 - [x] Update `TODO.md` with exact verified results
 - [x] Commit and push cleanly to `feat/overnight-run` (NEVER push to `main`)

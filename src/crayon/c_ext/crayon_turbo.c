@@ -1,5 +1,5 @@
 /*
- * CRAYON TURBO ENGINE v6.2
+ * CRAYON TURBO ENGINE v6.3
  * High-throughput SIMD (AVX2 / AVX-512) + Multi-Worker DAT Tokenizer.
  */
 
@@ -51,7 +51,7 @@
   #define FORCE_INLINE static inline
 #endif
 
-#define L1_SETS         512u
+#define L1_SETS         1024u
 #define L1_SET_MASK     (L1_SETS - 1u)
 #define L2_SETS_SHIFT   15
 #define L2_SETS         (1u << L2_SETS_SHIFT)
@@ -67,19 +67,35 @@
 #define STACK_TOK_CAP   16384u
 
 typedef struct {
+    int32_t  base;
+    int32_t  check;
+    int32_t  value;
+    uint16_t nwc_mask;
+    uint16_t _pad;
+} DATNode;
+
+typedef struct {
+    int32_t  node;
+    int32_t  best;
+    uint16_t best_nwc;
+    uint8_t  blen;
+    uint8_t  _pad;
+} Root2;
+
+typedef struct {
     uint64_t v0;
     uint64_t v1;
     int32_t  ids[3];
     uint8_t  ntoks;
     uint8_t  wlen;
-    uint16_t _pad;
+    uint16_t nwc_mask;
 } L1Entry;
 
 typedef struct {
     uint64_t key;
     int32_t  ids[4];
     int32_t  ntoks;
-    int32_t  _pad;
+    uint32_t nwc_mask;
 } WCEntry;
 
 typedef struct {
@@ -89,9 +105,8 @@ typedef struct {
 } TBuf;
 
 typedef struct {
-    const int32_t *base;
-    const int32_t *check;
-    const int32_t *values;
+    DATNode       *nodes;
+    Root2         *root2;
     uint32_t       size;
     int32_t        unk_id;
     uint8_t        has_space_prefix;
@@ -99,6 +114,7 @@ typedef struct {
     uint64_t       state_id;
     int32_t        byte_lut[256];
     int32_t        fast_sep_lut[256];
+    uint16_t       nwc_bit[256];
     uint8_t        isword[256];
     uint8_t        can_extend[256];
     uint8_t        cross_after_word[256];
@@ -130,9 +146,9 @@ static const uint64_t M16[17][2] = {
     {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL},
 };
 
-static TurboState       g_default_state = {0};
-static atomic_uint_fast64_t g_next_state_id = 1;
-static pthread_mutex_t  g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static TurboState            g_default_state = {0};
+static atomic_uint_fast64_t  g_next_state_id = 1;
+static pthread_mutex_t       g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static inline int tb_ensure(TBuf *b, size_t need) {
     if (LIKELY(b->cap >= need)) return 0;
@@ -182,15 +198,16 @@ static int _build_intcache(TurboState *st, uint32_t vsz) {
 
 static void state_release(TurboState *st) {
     _free_intcache(st);
+    free(st->nodes);
+    st->nodes = NULL;
+    free(st->root2);
+    st->root2 = NULL;
     if (st->pybuf_held) {
         PyBuffer_Release(&st->pybuf);
         st->pybuf_held = 0;
     }
     Py_XDECREF(st->buf_owner);
     st->buf_owner = NULL;
-    st->base = NULL;
-    st->check = NULL;
-    st->values = NULL;
     st->size = 0;
     st->state_id = 0;
 }
@@ -200,18 +217,43 @@ static void _build_luts(TurboState *st) {
         st->isword[c] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                          (c >= '0' && c <= '9') || c == '_' || c >= 0x80) ? 1 : 0;
     }
+    memset(st->nwc_bit, 0, sizeof(st->nwc_bit));
+    for (int c = 0; c < 256; ++c) {
+        if (st->isword[c]) continue;
+        uint16_t b;
+        switch (c) {
+            case ' ':  b = 1u << 0;  break;
+            case '\n': b = 1u << 1;  break;
+            case '.':  b = 1u << 2;  break;
+            case ',':  b = 1u << 3;  break;
+            case '-':  b = 1u << 4;  break;
+            case '\'': b = 1u << 5;  break;
+            case '"':  b = 1u << 6;  break;
+            case ':':  b = 1u << 7;  break;
+            case '/':  b = 1u << 8;  break;
+            case '(':  b = 1u << 9;  break;
+            case ')':  b = 1u << 10; break;
+            case '=':  b = 1u << 11; break;
+            case ';':  b = 1u << 12; break;
+            case '[':  b = 1u << 13; break;
+            case '\r': case '\t': b = 1u << 14; break;
+            default:   b = 1u << 15; break;
+        }
+        st->nwc_bit[c] = b;
+    }
     memset(st->can_extend, 0, sizeof(st->can_extend));
     memset(st->cross_after_word, 0, sizeof(st->cross_after_word));
     memset(st->pair_bits, 0, sizeof(st->pair_bits));
     st->has_space_prefix = 0;
     st->has_caw = 0;
 
+    DATNode *nodes = st->nodes;
     int32_t root_children[256];
     for (int c = 0; c < 256; ++c) {
-        int32_t nx = st->base[0] + c;
-        if (nx > 0 && (uint32_t)nx < st->size && st->check[nx] == 0) {
+        int32_t nx = nodes[0].base + c;
+        if (nx > 0 && (uint32_t)nx < st->size && nodes[nx].check == 0) {
             root_children[c] = nx;
-            st->byte_lut[c] = (st->values[nx] != -1) ? st->values[nx] : -1;
+            st->byte_lut[c] = (nodes[nx].value != -1) ? nodes[nx].value : -1;
         } else {
             root_children[c] = -1;
             st->byte_lut[c] = -1;
@@ -221,10 +263,10 @@ static void _build_luts(TurboState *st) {
     for (int c0 = 0; c0 < 256; ++c0) {
         int32_t nx1 = root_children[c0];
         if (nx1 > 0) {
-            int32_t b1 = st->base[nx1];
+            int32_t b1 = nodes[nx1].base;
             for (int c1 = 0; c1 < 256; ++c1) {
                 int32_t nx2 = b1 + c1;
-                if (nx2 > 0 && (uint32_t)nx2 < st->size && st->check[nx2] == nx1) {
+                if (nx2 > 0 && (uint32_t)nx2 < st->size && nodes[nx2].check == nx1) {
                     st->can_extend[c0] = 1;
                     if (c0 == ' ' && st->isword[c1]) {
                         st->has_space_prefix = 1;
@@ -237,13 +279,16 @@ static void _build_luts(TurboState *st) {
     }
 
     for (uint32_t i = 1; i < st->size; ++i) {
-        int32_t p = st->check[i];
+        int32_t p = nodes[i].check;
         if (p > 0 && (uint32_t)p < st->size) {
-            int32_t c = (int32_t)i - st->base[p];
+            int32_t c = (int32_t)i - nodes[p].base;
             if ((uint32_t)c < 256u) {
-                int32_t gp = st->check[p];
+                if (!st->isword[c]) {
+                    nodes[p].nwc_mask |= st->nwc_bit[c];
+                }
+                int32_t gp = nodes[p].check;
                 if (gp >= 0 && (uint32_t)gp < st->size) {
-                    int32_t pc = p - st->base[gp];
+                    int32_t pc = p - nodes[gp].base;
                     if ((uint32_t)pc < 256u) {
                         st->pair_bits[pc][c >> 6] |= (1ULL << (c & 63));
                         if (!st->isword[c] && st->isword[pc]) {
@@ -252,6 +297,46 @@ static void _build_luts(TurboState *st) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Root2 *r2 = st->root2;
+    for (int c0 = 0; c0 < 256; ++c0) {
+        int32_t nx1 = root_children[c0];
+        int32_t b1_val = (nx1 > 0) ? nodes[nx1].value : -1;
+        uint16_t nwc1 = (nx1 > 0) ? nodes[nx1].nwc_mask : 0;
+        int32_t b1_base = (nx1 > 0) ? nodes[nx1].base : 0;
+        for (int c1 = 0; c1 < 256; ++c1) {
+            Root2 *e = &r2[(c0 << 8) | c1];
+            if (nx1 <= 0) {
+                e->node = -1;
+                e->best = -1;
+                e->blen = 0;
+                e->best_nwc = 0;
+                continue;
+            }
+            int32_t nx2 = b1_base + c1;
+            if (nx2 > 0 && (uint32_t)nx2 < st->size && nodes[nx2].check == nx1) {
+                e->node = nx2;
+                if (nodes[nx2].value != -1) {
+                    e->best = nodes[nx2].value;
+                    e->blen = 2;
+                    e->best_nwc = nodes[nx2].nwc_mask;
+                } else if (b1_val != -1) {
+                    e->best = b1_val;
+                    e->blen = 1;
+                    e->best_nwc = nwc1;
+                } else {
+                    e->best = -1;
+                    e->blen = 0;
+                    e->best_nwc = 0;
+                }
+            } else {
+                e->node = -1;
+                e->best = b1_val;
+                e->blen = (b1_val != -1) ? 1 : 0;
+                e->best_nwc = (b1_val != -1) ? nwc1 : 0;
             }
         }
     }
@@ -359,29 +444,44 @@ static size_t find_word(const uint8_t *t, size_t p, size_t n, const uint8_t *iw)
 #endif
 
 static inline int dat_match(const TurboState * restrict st, const uint8_t * restrict t,
-                            size_t end, size_t pos, int32_t * restrict out) {
-    const int32_t *base = st->base, *check = st->check, *values = st->values;
+                            size_t end, size_t pos, int32_t * restrict out,
+                            uint16_t * restrict out_nwc) {
+    const DATNode * restrict nodes = st->nodes;
     uint32_t sz = st->size;
-    int32_t node = 0, best = -1;
+    int32_t best = -1;
     int blen = 0;
+    uint16_t best_nwc = 0;
 
-    if (LIKELY(pos < end)) {
-        int32_t nx = base[0] + t[pos];
-        if (LIKELY(nx > 0 && (uint32_t)nx < sz && check[nx] == 0)) {
-            node = nx;
-            int32_t v = values[node];
-            if (v != -1) { best = v; blen = 1; }
-
-            for (size_t i = pos + 1; i < end; ++i) {
-                nx = base[node] + t[i];
-                if (UNLIKELY(nx <= 0 || (uint32_t)nx >= sz || check[nx] != node)) break;
+    if (LIKELY(pos + 1 < end)) {
+        const Root2 *r2 = &st->root2[((uint32_t)t[pos] << 8) | t[pos + 1]];
+        best = r2->best;
+        blen = r2->blen;
+        best_nwc = r2->best_nwc;
+        int32_t node = r2->node;
+        if (node > 0) {
+            const DATNode *nd = &nodes[node];
+            for (size_t i = pos + 2; i < end; ++i) {
+                int32_t nx = nd->base + t[i];
+                if (UNLIKELY(nx <= 0 || (uint32_t)nx >= sz || nodes[nx].check != node)) break;
                 node = nx;
-                v = values[node];
-                if (v != -1) { best = v; blen = (int)(i - pos) + 1; }
+                nd = &nodes[node];
+                if (nd->value != -1) {
+                    best = nd->value;
+                    blen = (int)(i - pos) + 1;
+                    best_nwc = nd->nwc_mask;
+                }
             }
+        }
+    } else if (pos < end) {
+        int32_t nx = nodes[0].base + t[pos];
+        if (nx > 0 && (uint32_t)nx < sz && nodes[nx].check == 0 && nodes[nx].value != -1) {
+            best = nodes[nx].value;
+            blen = 1;
+            best_nwc = nodes[nx].nwc_mask;
         }
     }
     *out = best;
+    if (out_nwc) *out_nwc = best_nwc;
     return blen;
 }
 
@@ -424,7 +524,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
     const int32_t * restrict fsep = st->fast_sep_lut;
     const uint8_t * restrict isw_lut = st->isword;
     const uint8_t * restrict ce = st->can_extend;
-    const uint8_t * restrict caw = st->cross_after_word;
+    const uint16_t * restrict nwc_bit = st->nwc_bit;
     const int32_t unk = st->unk_id;
 
     int32_t * restrict op = dst;
@@ -461,6 +561,17 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
     } \
 } while (0)
 
+#define CAW_FALLBACK(ws_val, we_val) do { \
+    size_t _wp = (ws_val); \
+    while (_wp < (we_val)) { \
+        int32_t _tid; \
+        int _ml = dat_match(st, text, len, _wp, &_tid, NULL); \
+        if (_ml > 0) { *op++ = _tid; _wp += (size_t)_ml; } \
+        else         { *op++ = unk;  _wp++; } \
+    } \
+    pos = _wp; \
+} while (0)
+
 #define WORD_LOOKUP_AND_EMIT(ws_val, we_val) do { \
     size_t _ws = (ws_val); \
     size_t _we = (we_val); \
@@ -474,6 +585,10 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
         uint32_t _h = hash16_fast(_v0, _v1, _wl); \
         L1Entry * restrict _l1e = &l1[_h & L1_SET_MASK]; \
         if (LIKELY(_l1e->v0 == _v0 && _l1e->v1 == _v1 && _l1e->wlen == (uint8_t)_wl)) { \
+            if (has_caw && UNLIKELY(_we < len && (_l1e->nwc_mask & nwc_bit[text[_we]]))) { \
+                CAW_FALLBACK(_ws, _we); \
+                break; \
+            } \
             uint8_t _nt = _l1e->ntoks; \
             if (LIKELY(_nt == 1)) { \
                 *op++ = _l1e->ids[0]; \
@@ -482,93 +597,129 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                 *op++ = _l1e->ids[1]; \
                 if (_nt == 3) *op++ = _l1e->ids[2]; \
             } \
+            pos = _we; \
             break; \
         } \
         uint64_t _key = ((uint64_t)_h) | ((uint64_t)_wl << 56) | (((_v0 ^ _v1) & 0xFFFFFFULL) << 32); \
         uint32_t _si = (_h ^ (_h >> 15)) & L2_SET_MASK; \
         WCEntry *_e0 = &l2[_si * 2], *_e1 = _e0 + 1; \
         if (LIKELY(_e0->key == _key && _e0->ntoks > 0)) { \
+            if (has_caw && UNLIKELY(_we < len && (_e0->nwc_mask & nwc_bit[text[_we]]))) { \
+                CAW_FALLBACK(_ws, _we); \
+                break; \
+            } \
             int _nt = _e0->ntoks; \
             *op++ = _e0->ids[0]; \
             if (_nt >= 2) *op++ = _e0->ids[1]; \
             if (_nt >= 3) *op++ = _e0->ids[2]; \
             if (_nt == 4) *op++ = _e0->ids[3]; \
             if (_nt <= 3) { \
-                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; _l1e->ntoks = (uint8_t)_nt; \
+                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; \
+                _l1e->ntoks = (uint8_t)_nt; _l1e->nwc_mask = (uint16_t)_e0->nwc_mask; \
                 _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2]; \
             } \
+            pos = _we; \
             break; \
         } \
         if (UNLIKELY(_e1->key == _key && _e1->ntoks > 0)) { \
             WCEntry _tmp = *_e0; *_e0 = *_e1; *_e1 = _tmp; \
+            if (has_caw && UNLIKELY(_we < len && (_e0->nwc_mask & nwc_bit[text[_we]]))) { \
+                CAW_FALLBACK(_ws, _we); \
+                break; \
+            } \
             int _nt = _e0->ntoks; \
             *op++ = _e0->ids[0]; \
             if (_nt >= 2) *op++ = _e0->ids[1]; \
             if (_nt >= 3) *op++ = _e0->ids[2]; \
             if (_nt == 4) *op++ = _e0->ids[3]; \
             if (_nt <= 3) { \
-                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; _l1e->ntoks = (uint8_t)_nt; \
+                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; \
+                _l1e->ntoks = (uint8_t)_nt; _l1e->nwc_mask = (uint16_t)_e0->nwc_mask; \
                 _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2]; \
             } \
+            pos = _we; \
             break; \
         } \
         size_t _wp = _ws; \
         int32_t _ts[4] = {-1, -1, -1, -1}; \
         int _cnt = 0; \
+        uint16_t _last_nwc = 0xFFFFu; \
+        int32_t *_op_save = op; \
         while (_wp < _we) { \
             int32_t _tid; \
-            int _ml = dat_match(st, text, _we, _wp, &_tid); \
+            int _ml = dat_match(st, text, _we, _wp, &_tid, &_last_nwc); \
             if (_ml > 0) { *op++ = _tid; if (_cnt < 4) _ts[_cnt] = _tid; _cnt++; _wp += (size_t)_ml; } \
-            else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; } \
+            else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; _last_nwc = 0xFFFFu; } \
         } \
         *_e1 = *_e0; \
         _e0->key = _key; \
+        _e0->nwc_mask = _last_nwc; \
         if (_cnt >= 1 && _cnt <= 4) { \
             _e0->ntoks = _cnt; \
             _e0->ids[0] = _ts[0]; _e0->ids[1] = _ts[1]; _e0->ids[2] = _ts[2]; _e0->ids[3] = _ts[3]; \
             if (_cnt <= 3) { \
-                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; _l1e->ntoks = (uint8_t)_cnt; \
+                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; \
+                _l1e->ntoks = (uint8_t)_cnt; _l1e->nwc_mask = _last_nwc; \
                 _l1e->ids[0] = _ts[0]; _l1e->ids[1] = _ts[1]; _l1e->ids[2] = _ts[2]; \
             } \
         } else { \
             _e0->ntoks = 0; \
         } \
+        if (has_caw && UNLIKELY(_we < len && (_last_nwc & nwc_bit[text[_we]]))) { \
+            op = _op_save; \
+            CAW_FALLBACK(_ws, _we); \
+            break; \
+        } \
+        pos = _we; \
     } else if (_wl <= MAX_WORD_LEN) { \
         uint64_t _key = word_key(text + _ws, _wl); \
         uint32_t _si = (uint32_t)((_key * 11400714819323198485ULL) >> 48) & L2_SET_MASK; \
         WCEntry *_e0 = &l2[_si * 2], *_e1 = _e0 + 1; \
         if (LIKELY(_e0->key == _key && _e0->ntoks > 0)) { \
+            if (has_caw && UNLIKELY(_we < len && (_e0->nwc_mask & nwc_bit[text[_we]]))) { \
+                CAW_FALLBACK(_ws, _we); \
+                break; \
+            } \
             int _nt = _e0->ntoks; \
             for (int _k = 0; _k < _nt; ++_k) *op++ = _e0->ids[_k]; \
+            pos = _we; \
             break; \
         } \
         if (UNLIKELY(_e1->key == _key && _e1->ntoks > 0)) { \
             WCEntry _tmp = *_e0; *_e0 = *_e1; *_e1 = _tmp; \
+            if (has_caw && UNLIKELY(_we < len && (_e0->nwc_mask & nwc_bit[text[_we]]))) { \
+                CAW_FALLBACK(_ws, _we); \
+                break; \
+            } \
             int _nt = _e0->ntoks; \
             for (int _k = 0; _k < _nt; ++_k) *op++ = _e0->ids[_k]; \
+            pos = _we; \
             break; \
         } \
         size_t _wp = _ws; \
         int32_t _ts[4] = {-1, -1, -1, -1}; \
         int _cnt = 0; \
+        uint16_t _last_nwc = 0xFFFFu; \
+        int32_t *_op_save = op; \
         while (_wp < _we) { \
             int32_t _tid; \
-            int _ml = dat_match(st, text, _we, _wp, &_tid); \
+            int _ml = dat_match(st, text, _we, _wp, &_tid, &_last_nwc); \
             if (_ml > 0) { *op++ = _tid; if (_cnt < 4) _ts[_cnt] = _tid; _cnt++; _wp += (size_t)_ml; } \
-            else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; } \
+            else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; _last_nwc = 0xFFFFu; } \
         } \
         *_e1 = *_e0; \
         _e0->key = _key; \
+        _e0->nwc_mask = _last_nwc; \
         _e0->ntoks = (_cnt >= 1 && _cnt <= 4) ? _cnt : 0; \
         _e0->ids[0] = _ts[0]; _e0->ids[1] = _ts[1]; _e0->ids[2] = _ts[2]; _e0->ids[3] = _ts[3]; \
-    } else { \
-        size_t _wp = _ws; \
-        while (_wp < _we) { \
-            int32_t _tid; \
-            int _ml = dat_match(st, text, _we, _wp, &_tid); \
-            if (_ml > 0) { *op++ = _tid; _wp += (size_t)_ml; } \
-            else         { *op++ = unk;  _wp++; } \
+        if (has_caw && UNLIKELY(_we < len && (_last_nwc & nwc_bit[text[_we]]))) { \
+            op = _op_save; \
+            CAW_FALLBACK(_ws, _we); \
+            break; \
         } \
+        pos = _we; \
+    } else { \
+        CAW_FALLBACK(_ws, _we); \
     } \
 } while (0)
 
@@ -583,18 +734,6 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
 #else
             we = find_nonword(text, ws + 2, len, isw_lut);
 #endif
-            if (has_caw && UNLIKELY(we < len && caw[text[we]])) {
-                size_t wp = ws;
-                while (wp < we) {
-                    int32_t tid;
-                    int ml = dat_match(st, text, len, wp, &tid);
-                    if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
-                    else        { *op++ = unk; wp++; }
-                }
-                pos = wp;
-                continue;
-            }
-            pos = we;
             do {
                 WORD_LOOKUP_AND_EMIT(ws, we);
             } while (0);
@@ -609,18 +748,6 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
 #else
             we = find_nonword(text, ws + 1, len, isw_lut);
 #endif
-            if (has_caw && UNLIKELY(we < len && caw[text[we]])) {
-                size_t wp = ws;
-                while (wp < we) {
-                    int32_t tid;
-                    int ml = dat_match(st, text, len, wp, &tid);
-                    if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
-                    else        { *op++ = unk; wp++; }
-                }
-                pos = wp;
-                continue;
-            }
-            pos = we;
             do {
                 WORD_LOOKUP_AND_EMIT(ws, we);
             } while (0);
@@ -656,7 +783,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                         wp++;
                     } else {
                         int32_t tid;
-                        int ml = dat_match(st, text, len, wp, &tid);
+                        int ml = dat_match(st, text, len, wp, &tid, NULL);
                         if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
                         else        { *op++ = unk; wp++; }
                     }
@@ -667,6 +794,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
     }
 
 #undef WORD_LOOKUP_AND_EMIT
+#undef CAW_FALLBACK
 #undef NEXT_WORD_END
 
     return (size_t)(op - dst);
@@ -946,7 +1074,7 @@ static size_t split_safe(const TurboState *st, const uint8_t *t, size_t lo_bound
 static int tokenize_parallel(const TurboState *st, const uint8_t *text, size_t len,
                              int *out_threads, size_t *out_total) {
     int max_t = g_num_workers + 1;
-    size_t thresh = (max_t <= 2) ? (256 * 1024) : (32 * 1024);
+    size_t thresh = (max_t <= 2) ? (64 * 1024) : (32 * 1024);
     int n_threads = (len >= thresh) ? (int)(len / MIN_CHUNK_BYTES) : 1;
     if (n_threads < 1) n_threads = 1;
     if (n_threads > max_t) n_threads = max_t;
@@ -1038,20 +1166,38 @@ static PyObject *state_load_dat(TurboState *st, PyObject *args) {
         return NULL;
     }
 
+    DATNode *nodes = (DATNode *)malloc((size_t)sz * sizeof(DATNode));
+    Root2 *root2 = (Root2 *)malloc(65536u * sizeof(Root2));
+    if (!nodes || !root2) {
+        free(nodes);
+        free(root2);
+        state_release(st);
+        return PyErr_NoMemory();
+    }
+
     const char *arr = raw + 12;
     size_t ab = (size_t)sz * 4;
-    st->base   = (const int32_t *)(arr);
-    st->check  = (const int32_t *)(arr + ab);
-    st->values = (const int32_t *)(arr + 2 * ab);
-    st->size   = sz;
+    const int32_t *base   = (const int32_t *)(arr);
+    const int32_t *check  = (const int32_t *)(arr + ab);
+    const int32_t *values = (const int32_t *)(arr + 2 * ab);
+
+    int32_t maxv = 0;
+    for (uint32_t i = 0; i < sz; ++i) {
+        nodes[i].base = base[i];
+        nodes[i].check = check[i];
+        nodes[i].value = values[i];
+        nodes[i].nwc_mask = 0;
+        nodes[i]._pad = 0;
+        if (values[i] > maxv) maxv = values[i];
+    }
+
+    st->nodes = nodes;
+    st->root2 = root2;
+    st->size = sz;
     st->unk_id = unk_id;
 
     _build_luts(st);
 
-    int32_t maxv = 0;
-    for (uint32_t i = 0; i < sz; ++i) {
-        if (st->values[i] > maxv) maxv = st->values[i];
-    }
     if (_build_intcache(st, (uint32_t)(maxv + 2)) != 0) {
         state_release(st);
         return PyErr_NoMemory();
@@ -1250,7 +1396,7 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
 
     Py_BEGIN_ALLOW_THREADS
     pthread_mutex_lock(&g_pool_mutex);
-    if (g_num_workers > 0 && n > 1 && total_bytes >= 128 * 1024) {
+    if (g_num_workers > 0 && n > 1 && total_bytes >= 32 * 1024) {
         int nw = (n - 1 < g_num_workers) ? (int)(n - 1) : g_num_workers;
         g_active_state = st;
         g_batch_txts = txts;
@@ -1357,7 +1503,7 @@ static PyObject *format_hw_info(uint32_t intcache_sz) {
 #endif
     if (!brand[0]) strcpy(brand, "Unknown CPU");
     char info[320];
-    snprintf(info, sizeof(info), "%s [Turbo/v6.2/%s/Pool=%d intcache=%u]",
+    snprintf(info, sizeof(info), "%s [Turbo/v6.3/%s/Pool=%d intcache=%u]",
              brand,
 #if HAVE_AVX512
              "AVX-512",
@@ -1436,7 +1582,7 @@ static PyMethodDef methods[] = {
 static struct PyModuleDef moduledef = {
     PyModuleDef_HEAD_INIT,
     "crayon_turbo",
-    "CRAYON Turbo Engine v6.2",
+    "CRAYON Turbo Engine v6.3",
     -1,
     methods,
     NULL,

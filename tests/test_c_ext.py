@@ -109,6 +109,21 @@ class TestCExtensions(unittest.TestCase):
             _ref_longest_match(adv_entries, adv_text, unk_id=1),
         )
 
+    def test_nwc_mask_and_root2_parity(self):
+        vocab = [
+            "<pad>", "<unk>", " ", "token", "token-", "don", "don't", "return",
+            "return ", "a", "ab", "b", "-", "'", ".", ". ", "x",
+        ]
+        entries = [(t, i) for i, t in enumerate(vocab)]
+        crayon_turbo.load_dat(crayon_compiler.compile_dat_bytes(vocab), 1)
+        samples = [
+            "token token- token. don't don return return  ab a x",
+            ("token token- don't return return  ab. " * 200),
+        ]
+        for s in samples:
+            self.assertEqual(crayon_turbo.tokenize(s).tolist(), _ref_longest_match(entries, s, unk_id=1))
+            self.assertEqual(crayon_turbo.tokenize_to_list(s), _ref_longest_match(entries, s, unk_id=1))
+
     def test_independent_engines_and_threads(self):
         from concurrent.futures import ThreadPoolExecutor
 
