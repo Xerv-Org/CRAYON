@@ -52,3 +52,11 @@ Clarity is non-negotiable. Clever, dense, or “optimized” code that reduces r
 
 These rules are absolute. Violations are rejected without soft feedback or negotiation. Fix the code or do not submit.
 
+
+---
+
+## MANDATORY BENCHMARK BAR (REAL-WORLD HARDEST BENCHMARK)
+- Do NOT use a tiny repeating 480-byte paragraph or `tok0..tok49571` synthetic filler in `bench_turbo.py`.
+- Benchmark on a **real-world, hardest-case diverse corpus** (mixed English/technical prose, Python/C++ source code, JSON/structured logs, numbers, punctuation, and Unicode/emoji with thousands of unique words so the word cache experiences realistic misses—NO artificial 100% L1 cache-hit loops).
+- Test with a **real external BYOV vocabulary** (e.g., real 50k–128k BPE `tokenizer.json` / `.tiktoken` downloaded or built from real subword merges, never dummy `tokN` placeholders).
+- Report **both** diverse/cold-cache `tokens/sec` & `MB/s` and batch `tokens/sec` honestly, and optimize the real-world trie-walk & cache-miss hot path to push real-world throughput as high as physically possible.
