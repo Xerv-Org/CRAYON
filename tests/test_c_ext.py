@@ -88,6 +88,55 @@ class TestCExtensions(unittest.TestCase):
             self.assertEqual(arr.tolist(), lst)
         self.assertIn("Turbo", crayon_turbo.get_hardware_info())
 
+    def test_parallel_chunk_boundary_parity_with_punctuation_and_adversarial(self):
+        vocab = [
+            "<pad>", "<unk>", " ", "  ", "\n", "\n\n", ".", ". ", ",", ", ",
+            "a", "the", " the", "hello", " world", "don", "n't", "don't", "x" * 20,
+        ]
+        entries = [(t, i) for i, t in enumerate(vocab)]
+        crayon_turbo.load_dat(crayon_compiler.compile_dat_bytes(vocab), 1)
+        text = ("hello world. the  don't\n\n" + ("x" * 20) + " ") * 12000
+        exp = _ref_longest_match(entries, text, unk_id=1)
+        self.assertEqual(crayon_turbo.tokenize(text).tolist(), exp)
+        self.assertEqual(crayon_turbo.tokenize_to_list(text), exp)
+
+        adv_vocab = ["<pad>", "<unk>", "a", "aa", "aaa", "aaaa"]
+        adv_entries = [(t, i) for i, t in enumerate(adv_vocab)]
+        crayon_turbo.load_dat(crayon_compiler.compile_dat_bytes(adv_vocab), 1)
+        adv_text = "a" * 300001
+        self.assertEqual(
+            crayon_turbo.tokenize(adv_text).tolist(),
+            _ref_longest_match(adv_entries, adv_text, unk_id=1),
+        )
+
+    def test_independent_engines_and_threads(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        e1 = crayon_turbo.Engine()
+        e2 = crayon_turbo.Engine()
+        e1.load_dat(crayon_compiler.compile_dat_bytes(["<pad>", "<unk>", "alpha", "beta", " "]), 1)
+        e2.load_dat(crayon_compiler.compile_dat_bytes(["<pad>", "<unk>", "gamma", "delta", " ", "alpha"]), 1)
+
+        self.assertEqual(e1.tokenize("alpha beta").tolist(), [2, 4, 3])
+        self.assertEqual(e2.tokenize("alpha delta").tolist(), [5, 4, 3])
+
+        def run1(_):
+            return e1.tokenize("alpha beta " * 200).tolist()
+
+        def run2(_):
+            return e2.tokenize("alpha delta " * 200).tolist()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f1 = [pool.submit(run1, i) for i in range(8)]
+            f2 = [pool.submit(run2, i) for i in range(8)]
+            for f in f1:
+                self.assertEqual(f.result(), [2, 4, 3, 4] * 200)
+            for f in f2:
+                self.assertEqual(f.result(), [5, 4, 3, 4] * 200)
+
+        e1.close()
+        e2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

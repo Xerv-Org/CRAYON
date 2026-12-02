@@ -123,8 +123,25 @@ class TestBYOVLoading(unittest.TestCase):
 
     def test_in_memory_dict_and_list(self):
         tok = CrayonTokenizer({"<unk>": 0, "alpha": 5, "beta": 9, " ": 2})
-        self.assertEqual(tok.encode("alpha beta"), [5, 2, 9])
+        self.assertEqual(tok.unk_token_id, 0)
+        self.assertEqual(tok.encode("alpha beta ?"), [5, 2, 9, 2, 0])
         self.assertEqual(tok.decode([5, 2, 9]), "alpha beta")
+        tok.close()
+
+    def test_wordpiece_vocab_txt_and_multi_tokenizer_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt_path = Path(tmp) / "vocab.txt"
+            txt_path.write_text("[PAD]\n[UNK]\nplay\n##ing\n", encoding="utf-8")
+            tok1 = CrayonTokenizer(txt_path, use_cache=False)
+            tok2 = CrayonTokenizer(["<pad>", "<unk>", "hello", " ", "world"])
+            self.assertEqual(tok1.get_info()["byte_mode"], "wordpiece")
+            self.assertEqual(tok1.encode("play"), [2])
+            self.assertEqual(tok2.encode("hello world"), [2, 3, 4])
+            # tok1 still uses its own vocabulary after tok2 was loaded
+            self.assertEqual(tok1.encode("play"), [2])
+            tok1.close()
+            self.assertEqual(tok2.encode("hello world"), [2, 3, 4])
+            tok2.close()
 
 
 if __name__ == "__main__":

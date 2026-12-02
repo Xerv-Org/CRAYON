@@ -153,12 +153,10 @@ class _ModuleProxy:
 
 
 crayon_turbo = _ModuleProxy(get_turbo_backend)
-crayon_cpu = crayon_turbo
 crayon_compiler = _ModuleProxy(get_compiler_backend)
 
 __all__ = [
     "crayon_turbo",
-    "crayon_cpu",
     "crayon_compiler",
     "get_turbo_backend",
     "is_turbo_available",

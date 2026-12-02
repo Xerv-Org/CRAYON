@@ -1,15 +1,6 @@
 /*
- * CRAYON TURBO ENGINE v6.1
- * ========================
+ * CRAYON TURBO ENGINE v6.2
  * High-throughput SIMD (AVX2 / AVX-512) + Multi-Worker DAT Tokenizer.
- *
- * Architecture:
- *  - 64-byte SIMD block bitmask scanner (AVX2 32B / AVX-512 64B) with tzcnt/ctzll.
- *  - Branchless 1..16-byte word key extraction + SSE4.2 hardware CRC32C hashing.
- *  - Direct-mapped 16KB L1d-resident word cache + 2-way L3-resident L2 word cache.
- *  - Compile-time specialized hot loops (space_prefix=0/1, has_caw=0/1).
- *  - Pre-sized output buffers (tokens <= bytes): zero bounds checks in hot loop.
- *  - Persistent spin+sem_wait worker pool with CPU affinity awareness.
  */
 
 #define _GNU_SOURCE
@@ -60,11 +51,10 @@
   #define FORCE_INLINE static inline
 #endif
 
-/* ── Cache & Pool Constants ─────────────────────────────────── */
 #define L1_SETS         512u
-#define L1_SET_MASK     (L1_SETS - 1u)          /* 512 * 32B = 16KB direct-mapped (L1d-resident) */
+#define L1_SET_MASK     (L1_SETS - 1u)
 #define L2_SETS_SHIFT   15
-#define L2_SETS         (1u << L2_SETS_SHIFT)   /* 32K * 2 * 32B = 2MB per worker */
+#define L2_SETS         (1u << L2_SETS_SHIFT)
 #define L2_SET_MASK     (L2_SETS - 1u)
 #define WC_WAYS         2u
 #define L1_TOTAL        L1_SETS
@@ -74,6 +64,7 @@
 #define MAX_WORKERS     64
 #define MIN_CHUNK_BYTES (32 * 1024)
 #define SPIN_ITERS      80000
+#define STACK_TOK_CAP   16384u
 
 typedef struct {
     uint64_t v0;
@@ -82,20 +73,42 @@ typedef struct {
     uint8_t  ntoks;
     uint8_t  wlen;
     uint16_t _pad;
-} L1Entry; /* 32 bytes: exact <=16-byte word match */
+} L1Entry;
 
 typedef struct {
     uint64_t key;
     int32_t  ids[4];
     int32_t  ntoks;
     int32_t  _pad;
-} WCEntry; /* 32 bytes: 2 ways = 64-byte cache line */
+} WCEntry;
 
 typedef struct {
     int32_t *d;
     size_t   n;
     size_t   cap;
 } TBuf;
+
+typedef struct {
+    const int32_t *base;
+    const int32_t *check;
+    const int32_t *values;
+    uint32_t       size;
+    int32_t        unk_id;
+    uint8_t        has_space_prefix;
+    uint8_t        has_caw;
+    uint64_t       state_id;
+    int32_t        byte_lut[256];
+    int32_t        fast_sep_lut[256];
+    uint8_t        isword[256];
+    uint8_t        can_extend[256];
+    uint8_t        cross_after_word[256];
+    uint64_t       pair_bits[256][4];
+    Py_buffer      pybuf;
+    int            pybuf_held;
+    PyObject      *buf_owner;
+    PyObject     **intcache;
+    uint32_t       intcache_sz;
+} TurboState;
 
 static const uint64_t M16[17][2] = {
     {0x0000000000000000ULL, 0x0000000000000000ULL},
@@ -117,31 +130,10 @@ static const uint64_t M16[17][2] = {
     {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL},
 };
 
-/* ── Global DAT State ───────────────────────────────────────── */
-static const int32_t *g_base   = NULL;
-static const int32_t *g_check  = NULL;
-static const int32_t *g_values = NULL;
-static uint32_t       g_size   = 0;
-static int32_t        g_unk_id = 1;
+static TurboState       g_default_state = {0};
+static atomic_uint_fast64_t g_next_state_id = 1;
+static pthread_mutex_t  g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static int32_t g_byte_lut[256];
-static int32_t g_fast_sep_lut[256];
-static uint8_t g_isword[256];
-static uint8_t g_can_extend[256];
-static uint8_t g_has_space_prefix = 0;
-static uint8_t g_cross_after_word[256];
-static uint8_t g_has_caw = 0;
-
-static Py_buffer g_pybuf;
-static int       g_pybuf_held = 0;
-static PyObject *g_buf_owner  = NULL;
-
-static PyObject **g_intcache    = NULL;
-static uint32_t   g_intcache_sz = 0;
-
-static atomic_uint g_wc_gen = 1;
-
-/* ── Output Buffer Helpers ──────────────────────────────────── */
 static inline int tb_ensure(TBuf *b, size_t need) {
     if (LIKELY(b->cap >= need)) return 0;
     size_t ncap = b->cap ? b->cap : 4096;
@@ -160,71 +152,82 @@ static inline void tb_free(TBuf *b) {
     b->cap = 0;
 }
 
-/* ── Int Cache ──────────────────────────────────────────────── */
-static void _free_intcache(void) {
-    if (g_intcache) {
-        for (uint32_t i = 0; i < g_intcache_sz; ++i)
-            Py_XDECREF(g_intcache[i]);
-        free(g_intcache);
-        g_intcache = NULL;
-        g_intcache_sz = 0;
+static void _free_intcache(TurboState *st) {
+    if (st->intcache) {
+        for (uint32_t i = 0; i < st->intcache_sz; ++i)
+            Py_XDECREF(st->intcache[i]);
+        free(st->intcache);
+        st->intcache = NULL;
+        st->intcache_sz = 0;
     }
 }
 
-static int _build_intcache(uint32_t vsz) {
-    _free_intcache();
-    g_intcache = (PyObject **)malloc((size_t)vsz * sizeof(PyObject *));
-    if (!g_intcache) return -1;
+static int _build_intcache(TurboState *st, uint32_t vsz) {
+    _free_intcache(st);
+    st->intcache = (PyObject **)malloc((size_t)vsz * sizeof(PyObject *));
+    if (!st->intcache) return -1;
     for (uint32_t i = 0; i < vsz; ++i) {
-        g_intcache[i] = PyLong_FromLong((long)i);
-        if (!g_intcache[i]) {
-            for (uint32_t j = 0; j < i; ++j) Py_DECREF(g_intcache[j]);
-            free(g_intcache);
-            g_intcache = NULL;
-            g_intcache_sz = 0;
+        st->intcache[i] = PyLong_FromLong((long)i);
+        if (!st->intcache[i]) {
+            for (uint32_t j = 0; j < i; ++j) Py_DECREF(st->intcache[j]);
+            free(st->intcache);
+            st->intcache = NULL;
+            st->intcache_sz = 0;
             return -1;
         }
     }
-    g_intcache_sz = vsz;
+    st->intcache_sz = vsz;
     return 0;
 }
 
-/* ── Lookup Table Builders ──────────────────────────────────── */
-static void _build_isword(void) {
-    for (int c = 0; c < 256; ++c) {
-        g_isword[c] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                       (c >= '0' && c <= '9') || c == '_' || c >= 0x80) ? 1 : 0;
+static void state_release(TurboState *st) {
+    _free_intcache(st);
+    if (st->pybuf_held) {
+        PyBuffer_Release(&st->pybuf);
+        st->pybuf_held = 0;
     }
+    Py_XDECREF(st->buf_owner);
+    st->buf_owner = NULL;
+    st->base = NULL;
+    st->check = NULL;
+    st->values = NULL;
+    st->size = 0;
+    st->state_id = 0;
 }
 
-static void _build_luts(void) {
-    memset(g_can_extend, 0, sizeof(g_can_extend));
-    memset(g_cross_after_word, 0, sizeof(g_cross_after_word));
-    g_has_space_prefix = 0;
-    g_has_caw = 0;
+static void _build_luts(TurboState *st) {
+    for (int c = 0; c < 256; ++c) {
+        st->isword[c] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '_' || c >= 0x80) ? 1 : 0;
+    }
+    memset(st->can_extend, 0, sizeof(st->can_extend));
+    memset(st->cross_after_word, 0, sizeof(st->cross_after_word));
+    memset(st->pair_bits, 0, sizeof(st->pair_bits));
+    st->has_space_prefix = 0;
+    st->has_caw = 0;
 
     int32_t root_children[256];
     for (int c = 0; c < 256; ++c) {
-        int32_t nx = g_base[0] + c;
-        if (nx > 0 && (uint32_t)nx < g_size && g_check[nx] == 0) {
+        int32_t nx = st->base[0] + c;
+        if (nx > 0 && (uint32_t)nx < st->size && st->check[nx] == 0) {
             root_children[c] = nx;
-            g_byte_lut[c] = (g_values[nx] != -1) ? g_values[nx] : -1;
+            st->byte_lut[c] = (st->values[nx] != -1) ? st->values[nx] : -1;
         } else {
             root_children[c] = -1;
-            g_byte_lut[c] = -1;
+            st->byte_lut[c] = -1;
         }
     }
 
     for (int c0 = 0; c0 < 256; ++c0) {
         int32_t nx1 = root_children[c0];
         if (nx1 > 0) {
-            int32_t b1 = g_base[nx1];
+            int32_t b1 = st->base[nx1];
             for (int c1 = 0; c1 < 256; ++c1) {
                 int32_t nx2 = b1 + c1;
-                if (nx2 > 0 && (uint32_t)nx2 < g_size && g_check[nx2] == nx1) {
-                    g_can_extend[c0] = 1;
-                    if (c0 == ' ' && g_isword[c1]) {
-                        g_has_space_prefix = 1;
+                if (nx2 > 0 && (uint32_t)nx2 < st->size && st->check[nx2] == nx1) {
+                    st->can_extend[c0] = 1;
+                    if (c0 == ' ' && st->isword[c1]) {
+                        st->has_space_prefix = 1;
                         break;
                     }
                     if (c0 != ' ') break;
@@ -233,17 +236,20 @@ static void _build_luts(void) {
         }
     }
 
-    for (uint32_t i = 1; i < g_size; ++i) {
-        int32_t p = g_check[i];
-        if (p > 0 && (uint32_t)p < g_size) {
-            int32_t c = (int32_t)i - g_base[p];
-            if ((uint32_t)c < 256u && !g_isword[c]) {
-                int32_t gp = g_check[p];
-                if (gp >= 0 && (uint32_t)gp < g_size) {
-                    int32_t pc = p - g_base[gp];
-                    if ((uint32_t)pc < 256u && g_isword[pc]) {
-                        g_cross_after_word[c] = 1;
-                        g_has_caw = 1;
+    for (uint32_t i = 1; i < st->size; ++i) {
+        int32_t p = st->check[i];
+        if (p > 0 && (uint32_t)p < st->size) {
+            int32_t c = (int32_t)i - st->base[p];
+            if ((uint32_t)c < 256u) {
+                int32_t gp = st->check[p];
+                if (gp >= 0 && (uint32_t)gp < st->size) {
+                    int32_t pc = p - st->base[gp];
+                    if ((uint32_t)pc < 256u) {
+                        st->pair_bits[pc][c >> 6] |= (1ULL << (c & 63));
+                        if (!st->isword[c] && st->isword[pc]) {
+                            st->cross_after_word[c] = 1;
+                            st->has_caw = 1;
+                        }
                     }
                 }
             }
@@ -251,20 +257,21 @@ static void _build_luts(void) {
     }
 
     for (int c = 0; c < 256; ++c) {
-        if (!g_isword[c] && !g_can_extend[c]) {
-            g_fast_sep_lut[c] = (g_byte_lut[c] >= 0) ? g_byte_lut[c] : g_unk_id;
+        if (!st->isword[c] && !st->can_extend[c]) {
+            st->fast_sep_lut[c] = (st->byte_lut[c] >= 0) ? st->byte_lut[c] : st->unk_id;
         } else {
-            g_fast_sep_lut[c] = -1;
+            st->fast_sep_lut[c] = -1;
         }
     }
 }
 
-/* ── Hash Functions ─────────────────────────────────────────── */
 static inline uint32_t hash16_fast(uint64_t v0, uint64_t v1, size_t wl) {
 #if HAVE_X86 && defined(__SSE4_2__)
     uint64_t h0 = __builtin_ia32_crc32di((uint64_t)wl, v0);
-    uint64_t h1 = __builtin_ia32_crc32di(0x517cc1b727220a95ULL, v1);
-    return (uint32_t)(h0 ^ (h1 * 0x9e3779b1U));
+    if (UNLIKELY(v1 != 0)) {
+        h0 = __builtin_ia32_crc32di(h0, v1);
+    }
+    return (uint32_t)h0;
 #else
     uint64_t h = v0 ^ (v1 * 1099511628211ULL) ^ ((uint64_t)wl << 56);
     h *= 11400714819323198485ULL;
@@ -284,7 +291,6 @@ static inline uint64_t word_key(const uint8_t * restrict d, size_t n) {
     return (h & 0x00FFFFFFFFFFFFFFULL) | ((uint64_t)n << 56);
 }
 
-/* ── SIMD Scanners ──────────────────────────────────────────── */
 #if HAVE_AVX512
 static inline uint64_t _wc_mask64(const uint8_t *p) {
     __m512i c = _mm512_loadu_si512((const void *)p);
@@ -321,46 +327,41 @@ static inline uint64_t _wc_mask64(const uint8_t *p) {
 }
 #endif
 
-static size_t find_nonword(const uint8_t *t, size_t p, size_t n) {
+static size_t find_nonword(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     while (p + 32 <= n) {
         uint32_t b = _wc_mask32(t + p);
         if (b != 0xFFFFFFFFu) return p + (size_t)__builtin_ctz(~b);
         p += 32;
     }
-    const uint8_t *iw = g_isword;
     for (; p < n; ++p) { if (!iw[t[p]]) break; }
     return p;
 }
 
-static size_t find_word(const uint8_t *t, size_t p, size_t n) {
+static size_t find_word(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     while (p + 32 <= n) {
         uint32_t b = _wc_mask32(t + p);
         if (b != 0) return p + (size_t)__builtin_ctz(b);
         p += 32;
     }
-    const uint8_t *iw = g_isword;
     for (; p < n; ++p) { if (iw[t[p]]) break; }
     return p;
 }
 #else
-static size_t find_nonword(const uint8_t *t, size_t p, size_t n) {
-    const uint8_t *iw = g_isword;
+static size_t find_nonword(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     for (; p < n; ++p) { if (!iw[t[p]]) break; }
     return p;
 }
 
-static size_t find_word(const uint8_t *t, size_t p, size_t n) {
-    const uint8_t *iw = g_isword;
+static size_t find_word(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     for (; p < n; ++p) { if (iw[t[p]]) break; }
     return p;
 }
 #endif
 
-/* ── DAT Longest-Match ──────────────────────────────────────── */
-static inline int dat_match(const uint8_t * restrict t, size_t end, size_t pos,
-                            int32_t * restrict out) {
-    const int32_t *base = g_base, *check = g_check, *values = g_values;
-    uint32_t sz = g_size;
+static inline int dat_match(const TurboState * restrict st, const uint8_t * restrict t,
+                            size_t end, size_t pos, int32_t * restrict out) {
+    const int32_t *base = st->base, *check = st->check, *values = st->values;
+    uint32_t sz = st->size;
     int32_t node = 0, best = -1;
     int blen = 0;
 
@@ -384,12 +385,11 @@ static inline int dat_match(const uint8_t * restrict t, size_t end, size_t pos,
     return blen;
 }
 
-/* ── Per-Worker State ───────────────────────────────────────── */
 typedef struct {
     _Alignas(64) L1Entry l1[L1_TOTAL];
     WCEntry *l2;
     TBuf     out;
-    uint32_t wc_gen;
+    uint64_t state_id;
 } WorkerCache;
 
 static WorkerCache *g_wcache[MAX_WORKERS + 1];
@@ -404,33 +404,30 @@ static WorkerCache *_get_worker_cache(int idx) {
             return NULL;
         }
         memset(wc->l2, 0, L2_TOTAL * sizeof(WCEntry));
-        wc->wc_gen = atomic_load_explicit(&g_wc_gen, memory_order_acquire);
         g_wcache[idx] = wc;
     }
     return wc;
 }
 
-/* ── Specialized Core Loop ──────────────────────────────────── */
-FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
-                                TBuf * restrict out, WorkerCache * restrict wcache,
-                                const int space_prefix, const int has_caw) {
-    uint32_t cur_gen = atomic_load_explicit(&g_wc_gen, memory_order_relaxed);
-    if (UNLIKELY(wcache->wc_gen != cur_gen)) {
+FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t * restrict text,
+                                  size_t len, int32_t * restrict dst, WorkerCache * restrict wcache,
+                                  const int space_prefix, const int has_caw) {
+    if (UNLIKELY(wcache->state_id != st->state_id)) {
         memset(wcache->l1, 0, sizeof(wcache->l1));
         memset(wcache->l2, 0, L2_TOTAL * sizeof(WCEntry));
-        wcache->wc_gen = cur_gen;
+        wcache->state_id = st->state_id;
     }
 
     L1Entry * restrict l1 = wcache->l1;
     WCEntry * restrict l2 = wcache->l2;
-    const int32_t * restrict blut = g_byte_lut;
-    const int32_t * restrict fsep = g_fast_sep_lut;
-    const uint8_t * restrict isw_lut = g_isword;
-    const uint8_t * restrict ce = g_can_extend;
-    const uint8_t * restrict caw = g_cross_after_word;
-    const int32_t unk = g_unk_id;
+    const int32_t * restrict blut = st->byte_lut;
+    const int32_t * restrict fsep = st->fast_sep_lut;
+    const uint8_t * restrict isw_lut = st->isword;
+    const uint8_t * restrict ce = st->can_extend;
+    const uint8_t * restrict caw = st->cross_after_word;
+    const int32_t unk = st->unk_id;
 
-    int32_t * restrict op = out->d + out->n;
+    int32_t * restrict op = dst;
     size_t pos = 0;
 
 #if HAVE_AVX2 || HAVE_AVX512
@@ -454,13 +451,13 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
             if (LIKELY(_off + _tz < 64)) { \
                 (out_we) = _sp + _tz; \
             } else { \
-                (out_we) = find_nonword(text, blk_end, len); \
+                (out_we) = find_nonword(text, blk_end, len, isw_lut); \
             } \
         } else { \
-            (out_we) = find_nonword(text, blk_end, len); \
+            (out_we) = find_nonword(text, blk_end, len, isw_lut); \
         } \
     } else { \
-        (out_we) = find_nonword(text, _sp, len); \
+        (out_we) = find_nonword(text, _sp, len, isw_lut); \
     } \
 } while (0)
 
@@ -487,7 +484,7 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
             } \
             break; \
         } \
-        uint64_t _key = ((uint64_t)_h) | ((uint64_t)_wl << 56) | ((_v0 ^ _v1) << 32); \
+        uint64_t _key = ((uint64_t)_h) | ((uint64_t)_wl << 56) | (((_v0 ^ _v1) & 0xFFFFFFULL) << 32); \
         uint32_t _si = (_h ^ (_h >> 15)) & L2_SET_MASK; \
         WCEntry *_e0 = &l2[_si * 2], *_e1 = _e0 + 1; \
         if (LIKELY(_e0->key == _key && _e0->ntoks > 0)) { \
@@ -520,7 +517,7 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
         int _cnt = 0; \
         while (_wp < _we) { \
             int32_t _tid; \
-            int _ml = dat_match(text, _we, _wp, &_tid); \
+            int _ml = dat_match(st, text, _we, _wp, &_tid); \
             if (_ml > 0) { *op++ = _tid; if (_cnt < 4) _ts[_cnt] = _tid; _cnt++; _wp += (size_t)_ml; } \
             else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; } \
         } \
@@ -556,7 +553,7 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
         int _cnt = 0; \
         while (_wp < _we) { \
             int32_t _tid; \
-            int _ml = dat_match(text, _we, _wp, &_tid); \
+            int _ml = dat_match(st, text, _we, _wp, &_tid); \
             if (_ml > 0) { *op++ = _tid; if (_cnt < 4) _ts[_cnt] = _tid; _cnt++; _wp += (size_t)_ml; } \
             else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; } \
         } \
@@ -568,7 +565,7 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
         size_t _wp = _ws; \
         while (_wp < _we) { \
             int32_t _tid; \
-            int _ml = dat_match(text, _we, _wp, &_tid); \
+            int _ml = dat_match(st, text, _we, _wp, &_tid); \
             if (_ml > 0) { *op++ = _tid; _wp += (size_t)_ml; } \
             else         { *op++ = unk;  _wp++; } \
         } \
@@ -584,13 +581,13 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
 #if HAVE_AVX2 || HAVE_AVX512
             NEXT_WORD_END(ws + 2, we);
 #else
-            we = find_nonword(text, ws + 2, len);
+            we = find_nonword(text, ws + 2, len, isw_lut);
 #endif
             if (has_caw && UNLIKELY(we < len && caw[text[we]])) {
                 size_t wp = ws;
                 while (wp < we) {
                     int32_t tid;
-                    int ml = dat_match(text, len, wp, &tid);
+                    int ml = dat_match(st, text, len, wp, &tid);
                     if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
                     else        { *op++ = unk; wp++; }
                 }
@@ -610,13 +607,13 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
 #if HAVE_AVX2 || HAVE_AVX512
             NEXT_WORD_END(ws + 1, we);
 #else
-            we = find_nonword(text, ws + 1, len);
+            we = find_nonword(text, ws + 1, len, isw_lut);
 #endif
             if (has_caw && UNLIKELY(we < len && caw[text[we]])) {
                 size_t wp = ws;
                 while (wp < we) {
                     int32_t tid;
-                    int ml = dat_match(text, len, wp, &tid);
+                    int ml = dat_match(st, text, len, wp, &tid);
                     if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
                     else        { *op++ = unk; wp++; }
                 }
@@ -646,7 +643,7 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
                     pos++;
                 }
             } else {
-                size_t ne = find_word(text, pos, len);
+                size_t ne = find_word(text, pos, len, isw_lut);
                 size_t wp = pos;
                 while (wp < ne) {
                     if (space_prefix && text[wp] == ' ' && wp + 1 == ne && ne < len && isw_lut[text[ne]]) {
@@ -659,7 +656,7 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
                         wp++;
                     } else {
                         int32_t tid;
-                        int ml = dat_match(text, len, wp, &tid);
+                        int ml = dat_match(st, text, len, wp, &tid);
                         if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
                         else        { *op++ = unk; wp++; }
                     }
@@ -672,28 +669,25 @@ FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
 #undef WORD_LOOKUP_AND_EMIT
 #undef NEXT_WORD_END
 
-    out->n = (size_t)(op - out->d);
+    return (size_t)(op - dst);
 }
 
-static void tokenize_one(const uint8_t * restrict text, size_t len,
-                         TBuf * restrict out, WorkerCache * restrict wcache) {
-    if (g_has_space_prefix) {
-        if (UNLIKELY(g_has_caw)) tokenize_core(text, len, out, wcache, 1, 1);
-        else                     tokenize_core(text, len, out, wcache, 1, 0);
+static size_t tokenize_one(const TurboState * restrict st, const uint8_t * restrict text,
+                           size_t len, int32_t * restrict dst, WorkerCache * restrict wcache) {
+    if (st->has_space_prefix) {
+        if (UNLIKELY(st->has_caw)) return tokenize_core(st, text, len, dst, wcache, 1, 1);
+        else                       return tokenize_core(st, text, len, dst, wcache, 1, 0);
     } else {
-        if (UNLIKELY(g_has_caw)) tokenize_core(text, len, out, wcache, 0, 1);
-        else                     tokenize_core(text, len, out, wcache, 0, 0);
+        if (UNLIKELY(st->has_caw)) return tokenize_core(st, text, len, dst, wcache, 0, 1);
+        else                       return tokenize_core(st, text, len, dst, wcache, 0, 0);
     }
 }
 
-/* ── Output Converters ──────────────────────────────────────── */
-static PyObject *tb_to_pylist(const TBuf *b) {
-    Py_ssize_t n = (Py_ssize_t)b->n;
+static PyObject *ids_to_pylist(const TurboState *st, const int32_t *ids, Py_ssize_t n) {
     PyObject *lst = PyList_New(n);
     if (!lst) return NULL;
-    const int32_t *ids = b->d;
-    uint32_t csz = g_intcache_sz;
-    PyObject **ic = g_intcache;
+    uint32_t csz = st->intcache_sz;
+    PyObject **ic = st->intcache;
     Py_ssize_t i = 0;
 
     for (; i + 4 <= n; i += 4) {
@@ -726,7 +720,6 @@ static PyObject *tb_to_pylist(const TBuf *b) {
     return lst;
 }
 
-/* ── Persistent Worker Pool ─────────────────────────────────── */
 typedef enum {
     JOB_NONE = 0,
     JOB_SPLIT_TOK,
@@ -747,26 +740,30 @@ typedef struct {
     sem_t          sem_wake;
 } WorkerTask;
 
-static int            g_num_workers = 0;
-static pthread_t      g_worker_tids[MAX_WORKERS];
-static WorkerTask     g_tasks[MAX_WORKERS + 1];
+static int               g_num_workers = 0;
+static pthread_t         g_worker_tids[MAX_WORKERS];
+static WorkerTask        g_tasks[MAX_WORKERS + 1];
+static const TurboState *g_active_state = NULL;
 
-static const char   **g_batch_txts = NULL;
-static Py_ssize_t    *g_batch_lens = NULL;
-static TBuf          *g_batch_bufs = NULL;
-static Py_ssize_t     g_batch_n    = 0;
-static atomic_size_t  g_batch_cur  = 0;
+static const char      **g_batch_txts = NULL;
+static Py_ssize_t       *g_batch_lens = NULL;
+static size_t           *g_batch_offs = NULL;
+static size_t           *g_batch_cnts = NULL;
+static int32_t          *g_batch_slab = NULL;
+static Py_ssize_t        g_batch_n    = 0;
+static atomic_size_t     g_batch_cur  = 0;
 
-static int            g_pool_started = 0;
+static int               g_pool_started = 0;
 
 static void _exec_worker_job(int wid, int kind) {
     WorkerCache *wc = _get_worker_cache(wid);
+    const TurboState *st = g_active_state;
     if (kind == JOB_SPLIT_TOK) {
         WorkerTask *t = &g_tasks[wid];
-        if (t->len > 0 && wc) {
+        if (t->len > 0 && wc && st) {
             wc->out.n = 0;
             if (tb_ensure(&wc->out, t->len + 8) == 0) {
-                tokenize_one(t->text, t->len, &wc->out, wc);
+                wc->out.n = tokenize_one(st, t->text, t->len, wc->out.d, wc);
             }
         } else if (wc) {
             wc->out.n = 0;
@@ -776,17 +773,19 @@ static void _exec_worker_job(int wid, int kind) {
         if (wc && wc->out.n > 0 && t->copy_dst) {
             memcpy(t->copy_dst + t->out_offset, wc->out.d, wc->out.n * sizeof(int32_t));
         }
-    } else if (kind == JOB_BATCH_TOK) {
+    } else if (kind == JOB_BATCH_TOK && wc && st) {
+        const size_t chunk = 8;
         for (;;) {
-            size_t idx = atomic_fetch_add_explicit(&g_batch_cur, 1, memory_order_relaxed);
-            if (idx >= (size_t)g_batch_n) break;
-            size_t blen = (size_t)g_batch_lens[idx];
-            TBuf *b = &g_batch_bufs[idx];
-            b->n = 0;
-            if (blen > 0 && wc) {
-                b->d = (int32_t *)malloc((blen + 8) * sizeof(int32_t));
-                b->cap = b->d ? (blen + 8) : 0;
-                if (b->d) tokenize_one((const uint8_t *)g_batch_txts[idx], blen, b, wc);
+            size_t start = atomic_fetch_add_explicit(&g_batch_cur, chunk, memory_order_relaxed);
+            if (start >= (size_t)g_batch_n) break;
+            size_t end = start + chunk;
+            if (end > (size_t)g_batch_n) end = (size_t)g_batch_n;
+            for (size_t idx = start; idx < end; ++idx) {
+                size_t blen = (size_t)g_batch_lens[idx];
+                g_batch_cnts[idx] = blen
+                    ? tokenize_one(st, (const uint8_t *)g_batch_txts[idx], blen,
+                                   g_batch_slab + g_batch_offs[idx], wc)
+                    : 0;
             }
         }
     }
@@ -827,28 +826,30 @@ have_job:
 }
 
 static void _stop_pool(void) {
-    if (!g_pool_started) return;
-    for (int i = 1; i <= g_num_workers; ++i) {
-        WorkerTask *t = &g_tasks[i];
-        uint32_t next_gen = atomic_load_explicit(&t->req_gen, memory_order_relaxed) + 1;
-        t->kind = JOB_SHUTDOWN;
-        atomic_store_explicit(&t->req_gen, next_gen, memory_order_seq_cst);
-        sem_post(&t->sem_wake);
-    }
-    for (int i = 0; i < g_num_workers; ++i) {
-        pthread_join(g_worker_tids[i], NULL);
-        sem_destroy(&g_tasks[i + 1].sem_wake);
-    }
-    g_pool_started = 0;
-    g_num_workers = 0;
-    for (int i = 0; i <= MAX_WORKERS; ++i) {
-        if (g_wcache[i]) {
-            tb_free(&g_wcache[i]->out);
-            free(g_wcache[i]->l2);
-            free(g_wcache[i]);
-            g_wcache[i] = NULL;
+    if (g_pool_started) {
+        for (int i = 1; i <= g_num_workers; ++i) {
+            WorkerTask *t = &g_tasks[i];
+            uint32_t next_gen = atomic_load_explicit(&t->req_gen, memory_order_relaxed) + 1;
+            t->kind = JOB_SHUTDOWN;
+            atomic_store_explicit(&t->req_gen, next_gen, memory_order_seq_cst);
+            sem_post(&t->sem_wake);
+        }
+        for (int i = 0; i < g_num_workers; ++i) {
+            pthread_join(g_worker_tids[i], NULL);
+            sem_destroy(&g_tasks[i + 1].sem_wake);
+        }
+        g_pool_started = 0;
+        g_num_workers = 0;
+        for (int i = 0; i <= MAX_WORKERS; ++i) {
+            if (g_wcache[i]) {
+                tb_free(&g_wcache[i]->out);
+                free(g_wcache[i]->l2);
+                free(g_wcache[i]);
+                g_wcache[i] = NULL;
+            }
         }
     }
+    state_release(&g_default_state);
 }
 
 static int _detect_available_cpus(void) {
@@ -916,26 +917,34 @@ static void _dispatch_pool(int kind, int n_workers) {
     }
 }
 
-static size_t split_at_ws_safe(const uint8_t *t, size_t target, size_t len) {
-    if (target >= len) return len;
-    size_t p = target;
-    size_t lo = (target > 128) ? target - 128 : 1;
-    if (g_has_space_prefix) {
-        while (p > lo) {
-            if (t[p] == ' ' && t[p - 1] != ' ') return p;
-            if (t[p - 1] == '\n' || t[p - 1] == '\t' || t[p - 1] == '\r') return p;
-            p--;
-        }
-    } else {
-        while (p > lo) {
-            if (t[p] == ' ' || t[p] == '\n' || t[p] == '\t' || t[p] == '\r') return p + 1;
-            p--;
-        }
-    }
-    return target;
+static inline int _pair_in_dat(const TurboState *st, uint8_t a, uint8_t b) {
+    return (int)((st->pair_bits[a][b >> 6] >> (b & 63)) & 1ULL);
 }
 
-static int tokenize_parallel(const uint8_t *text, size_t len, int *out_threads, size_t *out_total) {
+/* A boundary p is exact iff (t[p-1], t[p]) never appears inside any DAT token. */
+static size_t split_safe(const TurboState *st, const uint8_t *t, size_t lo_bound,
+                         size_t target, size_t hi_bound) {
+    if (target >= hi_bound) return hi_bound;
+    size_t min_p = (lo_bound > 0) ? lo_bound : 1;
+    size_t search_lo = (target > 4096 && target - 4096 > min_p) ? (target - 4096) : min_p;
+
+    for (size_t p = target; p >= search_lo; --p) {
+        if ((t[p] == ' ' || t[p - 1] == '\n' || t[p - 1] == '\t') && !_pair_in_dat(st, t[p - 1], t[p])) {
+            return p;
+        }
+    }
+    for (size_t p = target; p >= search_lo; --p) {
+        if (!_pair_in_dat(st, t[p - 1], t[p])) return p;
+    }
+    size_t search_hi = (target + 4096 < hi_bound) ? (target + 4096) : (hi_bound - 1);
+    for (size_t p = target + 1; p <= search_hi; ++p) {
+        if (!_pair_in_dat(st, t[p - 1], t[p])) return p;
+    }
+    return 0;
+}
+
+static int tokenize_parallel(const TurboState *st, const uint8_t *text, size_t len,
+                             int *out_threads, size_t *out_total) {
     int max_t = g_num_workers + 1;
     size_t thresh = (max_t <= 2) ? (256 * 1024) : (32 * 1024);
     int n_threads = (len >= thresh) ? (int)(len / MIN_CHUNK_BYTES) : 1;
@@ -945,9 +954,8 @@ static int tokenize_parallel(const uint8_t *text, size_t len, int *out_threads, 
     if (n_threads == 1) {
         WorkerCache *wc0 = _get_worker_cache(0);
         if (!wc0) return -1;
-        wc0->out.n = 0;
         if (tb_ensure(&wc0->out, len + 8) != 0) return -1;
-        tokenize_one(text, len, &wc0->out, wc0);
+        wc0->out.n = tokenize_one(st, text, len, wc0->out.d, wc0);
         *out_threads = 1;
         *out_total = wc0->out.n;
         return 0;
@@ -956,10 +964,15 @@ static int tokenize_parallel(const uint8_t *text, size_t len, int *out_threads, 
     size_t prev = 0;
     int actual = 0;
     for (int i = 0; i < n_threads; ++i) {
-        size_t end = (i == n_threads - 1)
-                         ? len
-                         : split_at_ws_safe(text, ((size_t)(i + 1) * len) / (size_t)n_threads, len);
-        if (end < prev) end = prev;
+        size_t end;
+        if (i == n_threads - 1) {
+            end = len;
+        } else {
+            size_t target = ((size_t)(i + 1) * len) / (size_t)n_threads;
+            if (target <= prev) target = prev + 1;
+            end = split_safe(st, text, prev + 1, target, len);
+            if (end == 0) end = len;
+        }
         g_tasks[i].text = text + prev;
         g_tasks[i].len = end - prev;
         prev = end;
@@ -967,6 +980,17 @@ static int tokenize_parallel(const uint8_t *text, size_t len, int *out_threads, 
         if (prev >= len) break;
     }
 
+    if (actual == 1) {
+        WorkerCache *wc0 = _get_worker_cache(0);
+        if (!wc0) return -1;
+        if (tb_ensure(&wc0->out, len + 8) != 0) return -1;
+        wc0->out.n = tokenize_one(st, text, len, wc0->out.d, wc0);
+        *out_threads = 1;
+        *out_total = wc0->out.n;
+        return 0;
+    }
+
+    g_active_state = st;
     _dispatch_pool(JOB_SPLIT_TOK, actual - 1);
 
     size_t total = 0;
@@ -980,65 +1004,70 @@ static int tokenize_parallel(const uint8_t *text, size_t len, int *out_threads, 
     return 0;
 }
 
-/* ── Python API: load_dat ───────────────────────────────────── */
-static PyObject *py_load_dat(PyObject *self, PyObject *args) {
+static void _free_capsule(PyObject *cap) {
+    void *ptr = PyCapsule_GetPointer(cap, NULL);
+    free(ptr);
+}
+
+static PyObject *state_load_dat(TurboState *st, PyObject *args) {
     PyObject *buf_obj = NULL;
     int unk_id = 1;
     if (!PyArg_ParseTuple(args, "O|i", &buf_obj, &unk_id)) return NULL;
 
-    if (g_pybuf_held) { PyBuffer_Release(&g_pybuf); g_pybuf_held = 0; }
-    Py_XDECREF(g_buf_owner);
-    g_buf_owner = NULL;
+    state_release(st);
 
-    if (PyObject_GetBuffer(buf_obj, &g_pybuf, PyBUF_SIMPLE) != 0) {
+    if (PyObject_GetBuffer(buf_obj, &st->pybuf, PyBUF_SIMPLE) != 0) {
         PyErr_SetString(PyExc_TypeError, "Expected buffer");
         return NULL;
     }
-    g_pybuf_held = 1;
+    st->pybuf_held = 1;
     Py_INCREF(buf_obj);
-    g_buf_owner = buf_obj;
+    st->buf_owner = buf_obj;
 
-    const char *raw = (const char *)g_pybuf.buf;
-    Py_ssize_t bl = g_pybuf.len;
+    const char *raw = (const char *)st->pybuf.buf;
+    Py_ssize_t bl = st->pybuf.len;
     if (bl < 12 || memcmp(raw, "CRAY", 4) != 0) {
+        state_release(st);
         PyErr_SetString(PyExc_ValueError, "Invalid DAT magic");
         return NULL;
     }
     uint32_t sz = *(const uint32_t *)(raw + 8);
     if ((size_t)bl < 12 + (size_t)sz * 12) {
+        state_release(st);
         PyErr_SetString(PyExc_ValueError, "DAT too small");
         return NULL;
     }
 
     const char *arr = raw + 12;
     size_t ab = (size_t)sz * 4;
-    g_base   = (const int32_t *)(arr);
-    g_check  = (const int32_t *)(arr + ab);
-    g_values = (const int32_t *)(arr + 2 * ab);
-    g_size   = sz;
-    g_unk_id = unk_id;
+    st->base   = (const int32_t *)(arr);
+    st->check  = (const int32_t *)(arr + ab);
+    st->values = (const int32_t *)(arr + 2 * ab);
+    st->size   = sz;
+    st->unk_id = unk_id;
 
-    _build_isword();
-    _build_luts();
+    _build_luts(st);
 
     int32_t maxv = 0;
     for (uint32_t i = 0; i < sz; ++i) {
-        if (g_values[i] > maxv) maxv = g_values[i];
+        if (st->values[i] > maxv) maxv = st->values[i];
     }
-    if (_build_intcache((uint32_t)(maxv + 2)) != 0) return PyErr_NoMemory();
+    if (_build_intcache(st, (uint32_t)(maxv + 2)) != 0) {
+        state_release(st);
+        return PyErr_NoMemory();
+    }
 
-    atomic_fetch_add_explicit(&g_wc_gen, 1, memory_order_acq_rel);
+    st->state_id = atomic_fetch_add_explicit(&g_next_state_id, 1, memory_order_acq_rel);
     _start_pool();
     return PyLong_FromUnsignedLong(sz);
 }
 
-/* ── Python API: tokenize (METH_O for minimal call overhead) ── */
-static PyObject *py_tokenize(PyObject *self, PyObject *arg) {
+static PyObject *state_tokenize(TurboState *st, PyObject *arg) {
     if (UNLIKELY(!PyUnicode_Check(arg))) {
         PyErr_SetString(PyExc_TypeError, "Expected str");
         return NULL;
     }
-    if (UNLIKELY(!g_size)) {
+    if (UNLIKELY(!st->size)) {
         PyErr_SetString(PyExc_RuntimeError, "call load_dat() first");
         return NULL;
     }
@@ -1046,46 +1075,85 @@ static PyObject *py_tokenize(PyObject *self, PyObject *arg) {
     const char *text = PyUnicode_AsUTF8AndSize(arg, &len);
     if (UNLIKELY(!text)) return NULL;
 
+    if (len <= (Py_ssize_t)STACK_TOK_CAP) {
+        int32_t sbuf[STACK_TOK_CAP];
+        size_t total_n = 0;
+        Py_BEGIN_ALLOW_THREADS
+        pthread_mutex_lock(&g_pool_mutex);
+        WorkerCache *wc0 = _get_worker_cache(0);
+        if (wc0) total_n = tokenize_one(st, (const uint8_t *)text, (size_t)len, sbuf, wc0);
+        pthread_mutex_unlock(&g_pool_mutex);
+        Py_END_ALLOW_THREADS
+
+        npy_intp dims[1] = {(npy_intp)total_n};
+        PyObject *arr = PyArray_SimpleNew(1, dims, NPY_INT32);
+        if (!arr) return NULL;
+        if (total_n > 0) memcpy(PyArray_DATA((PyArrayObject *)arr), sbuf, total_n * sizeof(int32_t));
+        return arr;
+    }
+
     int n_threads = 1;
     size_t total_n = 0;
     int rc = 0;
+    int32_t *out_buf = NULL;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = tokenize_parallel((const uint8_t *)text, (size_t)len, &n_threads, &total_n);
+    pthread_mutex_lock(&g_pool_mutex);
+    rc = tokenize_parallel(st, (const uint8_t *)text, (size_t)len, &n_threads, &total_n);
+    if (rc == 0 && total_n > 0) {
+        out_buf = (int32_t *)malloc(total_n * sizeof(int32_t));
+        if (!out_buf) {
+            rc = -1;
+        } else if (n_threads == 1) {
+            memcpy(out_buf, _get_worker_cache(0)->out.d, total_n * sizeof(int32_t));
+        } else if (total_n < 131072) {
+            for (int i = 0; i < n_threads; ++i) {
+                WorkerCache *wc = _get_worker_cache(i);
+                if (wc && wc->out.n > 0) {
+                    memcpy(out_buf + g_tasks[i].out_offset, wc->out.d, wc->out.n * sizeof(int32_t));
+                }
+            }
+        } else {
+            for (int i = 0; i < n_threads; ++i) g_tasks[i].copy_dst = out_buf;
+            _dispatch_pool(JOB_PARALLEL_COPY, n_threads - 1);
+        }
+    }
+    pthread_mutex_unlock(&g_pool_mutex);
     Py_END_ALLOW_THREADS
 
-    if (rc != 0) return PyErr_NoMemory();
+    if (rc != 0) {
+        free(out_buf);
+        return PyErr_NoMemory();
+    }
 
     npy_intp dims[1] = {(npy_intp)total_n};
-    PyObject *arr = PyArray_SimpleNew(1, dims, NPY_INT32);
-    if (!arr) return NULL;
-    if (total_n == 0) return arr;
+    if (total_n == 0) return PyArray_SimpleNew(1, dims, NPY_INT32);
 
-    int32_t *dst = (int32_t *)PyArray_DATA((PyArrayObject *)arr);
-    if (n_threads == 1) {
-        memcpy(dst, _get_worker_cache(0)->out.d, total_n * sizeof(int32_t));
-    } else if (total_n < 65536) {
-        for (int i = 0; i < n_threads; ++i) {
-            WorkerCache *wc = _get_worker_cache(i);
-            if (wc && wc->out.n > 0) {
-                memcpy(dst + g_tasks[i].out_offset, wc->out.d, wc->out.n * sizeof(int32_t));
-            }
-        }
-    } else {
-        Py_BEGIN_ALLOW_THREADS
-        for (int i = 0; i < n_threads; ++i) g_tasks[i].copy_dst = dst;
-        _dispatch_pool(JOB_PARALLEL_COPY, n_threads - 1);
-        Py_END_ALLOW_THREADS
+    PyObject *arr = PyArray_SimpleNewFromData(1, dims, NPY_INT32, out_buf);
+    if (!arr) {
+        free(out_buf);
+        return NULL;
+    }
+    PyObject *cap = PyCapsule_New(out_buf, NULL, _free_capsule);
+    if (!cap) {
+        free(out_buf);
+        Py_DECREF(arr);
+        return NULL;
+    }
+    if (PyArray_SetBaseObject((PyArrayObject *)arr, cap) < 0) {
+        Py_DECREF(cap);
+        Py_DECREF(arr);
+        return NULL;
     }
     return arr;
 }
 
-static PyObject *py_tokenize_to_list(PyObject *self, PyObject *arg) {
+static PyObject *state_tokenize_to_list(TurboState *st, PyObject *arg) {
     if (UNLIKELY(!PyUnicode_Check(arg))) {
         PyErr_SetString(PyExc_TypeError, "Expected str");
         return NULL;
     }
-    if (UNLIKELY(!g_size)) {
+    if (UNLIKELY(!st->size)) {
         PyErr_SetString(PyExc_RuntimeError, "call load_dat() first");
         return NULL;
     }
@@ -1093,125 +1161,185 @@ static PyObject *py_tokenize_to_list(PyObject *self, PyObject *arg) {
     const char *text = PyUnicode_AsUTF8AndSize(arg, &len);
     if (UNLIKELY(!text)) return NULL;
 
+    if (len <= (Py_ssize_t)STACK_TOK_CAP) {
+        int32_t sbuf[STACK_TOK_CAP];
+        size_t total_n = 0;
+        Py_BEGIN_ALLOW_THREADS
+        pthread_mutex_lock(&g_pool_mutex);
+        WorkerCache *wc0 = _get_worker_cache(0);
+        if (wc0) total_n = tokenize_one(st, (const uint8_t *)text, (size_t)len, sbuf, wc0);
+        pthread_mutex_unlock(&g_pool_mutex);
+        Py_END_ALLOW_THREADS
+        return ids_to_pylist(st, sbuf, (Py_ssize_t)total_n);
+    }
+
     int n_threads = 1;
     size_t total_n = 0;
     int rc = 0;
+    int32_t *out_buf = NULL;
 
     Py_BEGIN_ALLOW_THREADS
-    rc = tokenize_parallel((const uint8_t *)text, (size_t)len, &n_threads, &total_n);
-    Py_END_ALLOW_THREADS
-
-    if (rc != 0) return PyErr_NoMemory();
-    if (n_threads == 1) return tb_to_pylist(&_get_worker_cache(0)->out);
-
-    PyObject *lst = PyList_New((Py_ssize_t)total_n);
-    if (!lst) return NULL;
-    uint32_t csz = g_intcache_sz;
-    PyObject **ic = g_intcache;
-    Py_ssize_t out_i = 0;
-    for (int t = 0; t < n_threads; ++t) {
-        WorkerCache *wc = _get_worker_cache(t);
-        const int32_t *ids = wc->out.d;
-        Py_ssize_t cn = (Py_ssize_t)wc->out.n;
-        for (Py_ssize_t k = 0; k < cn; ++k) {
-            int32_t id = ids[k];
-            PyObject *v;
-            if (LIKELY((uint32_t)id < csz)) { v = ic[id]; Py_INCREF(v); }
-            else { v = PyLong_FromLong((long)id); if (!v) { Py_DECREF(lst); return NULL; } }
-            PyList_SET_ITEM(lst, out_i++, v);
+    pthread_mutex_lock(&g_pool_mutex);
+    rc = tokenize_parallel(st, (const uint8_t *)text, (size_t)len, &n_threads, &total_n);
+    if (rc == 0 && total_n > 0) {
+        out_buf = (int32_t *)malloc(total_n * sizeof(int32_t));
+        if (!out_buf) {
+            rc = -1;
+        } else if (n_threads == 1) {
+            memcpy(out_buf, _get_worker_cache(0)->out.d, total_n * sizeof(int32_t));
+        } else {
+            for (int i = 0; i < n_threads; ++i) {
+                WorkerCache *wc = _get_worker_cache(i);
+                if (wc && wc->out.n > 0) {
+                    memcpy(out_buf + g_tasks[i].out_offset, wc->out.d, wc->out.n * sizeof(int32_t));
+                }
+            }
         }
     }
+    pthread_mutex_unlock(&g_pool_mutex);
+    Py_END_ALLOW_THREADS
+
+    if (rc != 0) {
+        free(out_buf);
+        return PyErr_NoMemory();
+    }
+    PyObject *lst = ids_to_pylist(st, out_buf, (Py_ssize_t)total_n);
+    free(out_buf);
     return lst;
 }
 
-static PyObject *py_tokenize_batch_impl(PyObject *sl, int as_list) {
-    if (!g_size) { PyErr_SetString(PyExc_RuntimeError, "call load_dat() first"); return NULL; }
+static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_list) {
+    if (!st->size) { PyErr_SetString(PyExc_RuntimeError, "call load_dat() first"); return NULL; }
     Py_ssize_t n = PyList_GET_SIZE(sl);
     if (!n) return PyList_New(0);
 
     const char **txts = (const char **)malloc((size_t)n * sizeof(char *));
     Py_ssize_t  *lens = (Py_ssize_t *)malloc((size_t)n * sizeof(Py_ssize_t));
-    if (!txts || !lens) { free(txts); free(lens); return PyErr_NoMemory(); }
+    size_t      *offs = (size_t *)malloc((size_t)n * sizeof(size_t));
+    size_t      *cnts = (size_t *)calloc((size_t)n, sizeof(size_t));
+    if (!txts || !lens || !offs || !cnts) {
+        free(txts); free(lens); free(offs); free(cnts);
+        return PyErr_NoMemory();
+    }
 
+    size_t slab_ints = 0;
     size_t total_bytes = 0;
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject *it = PyList_GET_ITEM(sl, i);
         if (!PyUnicode_Check(it)) {
-            free(txts); free(lens);
+            free(txts); free(lens); free(offs); free(cnts);
             PyErr_Format(PyExc_TypeError, "Item %zd not str", i);
             return NULL;
         }
         txts[i] = PyUnicode_AsUTF8AndSize(it, &lens[i]);
-        if (!txts[i]) { free(txts); free(lens); return NULL; }
+        if (!txts[i]) {
+            free(txts); free(lens); free(offs); free(cnts);
+            return NULL;
+        }
+        offs[i] = slab_ints;
+        size_t padded = (((size_t)lens[i] + 15u) & ~(size_t)15u);
+        slab_ints += padded ? padded : 16u;
         total_bytes += (size_t)lens[i];
     }
 
-    TBuf *bufs = (TBuf *)calloc((size_t)n, sizeof(TBuf));
-    if (!bufs) { free(txts); free(lens); return PyErr_NoMemory(); }
+    int32_t *slab = (int32_t *)malloc((slab_ints ? slab_ints : 1) * sizeof(int32_t));
+    if (!slab) {
+        free(txts); free(lens); free(offs); free(cnts);
+        return PyErr_NoMemory();
+    }
 
     Py_BEGIN_ALLOW_THREADS
+    pthread_mutex_lock(&g_pool_mutex);
     if (g_num_workers > 0 && n > 1 && total_bytes >= 128 * 1024) {
         int nw = (n - 1 < g_num_workers) ? (int)(n - 1) : g_num_workers;
+        g_active_state = st;
         g_batch_txts = txts;
         g_batch_lens = lens;
-        g_batch_bufs = bufs;
+        g_batch_offs = offs;
+        g_batch_cnts = cnts;
+        g_batch_slab = slab;
         g_batch_n = n;
         atomic_store_explicit(&g_batch_cur, 0, memory_order_release);
         _dispatch_pool(JOB_BATCH_TOK, nw);
     } else {
         WorkerCache *wc0 = _get_worker_cache(0);
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            size_t blen = (size_t)lens[i];
-            if (blen > 0 && wc0) {
-                bufs[i].d = (int32_t *)malloc((blen + 8) * sizeof(int32_t));
-                bufs[i].cap = bufs[i].d ? (blen + 8) : 0;
-                if (bufs[i].d) tokenize_one((const uint8_t *)txts[i], blen, &bufs[i], wc0);
+        if (wc0) {
+            for (Py_ssize_t i = 0; i < n; ++i) {
+                size_t blen = (size_t)lens[i];
+                cnts[i] = blen
+                    ? tokenize_one(st, (const uint8_t *)txts[i], blen, slab + offs[i], wc0)
+                    : 0;
             }
         }
     }
+    pthread_mutex_unlock(&g_pool_mutex);
     Py_END_ALLOW_THREADS
 
     PyObject *res = PyList_New(n);
     if (!res) {
-        for (Py_ssize_t i = 0; i < n; ++i) tb_free(&bufs[i]);
-        free(bufs); free(txts); free(lens);
+        free(slab); free(txts); free(lens); free(offs); free(cnts);
         return NULL;
     }
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject *sub;
+        const int32_t *src = slab + offs[i];
+        size_t cnt = cnts[i];
         if (as_list) {
-            sub = tb_to_pylist(&bufs[i]);
+            sub = ids_to_pylist(st, src, (Py_ssize_t)cnt);
         } else {
-            npy_intp dims[1] = {(npy_intp)bufs[i].n};
+            npy_intp dims[1] = {(npy_intp)cnt};
             sub = PyArray_SimpleNew(1, dims, NPY_INT32);
-            if (sub && bufs[i].n) {
-                memcpy(PyArray_DATA((PyArrayObject *)sub), bufs[i].d, bufs[i].n * 4);
-            }
+            if (sub && cnt) memcpy(PyArray_DATA((PyArrayObject *)sub), src, cnt * sizeof(int32_t));
         }
-        tb_free(&bufs[i]);
         if (!sub) {
             Py_DECREF(res);
-            for (Py_ssize_t j = i + 1; j < n; ++j) tb_free(&bufs[j]);
-            free(bufs); free(txts); free(lens);
+            free(slab); free(txts); free(lens); free(offs); free(cnts);
             return NULL;
         }
         PyList_SET_ITEM(res, i, sub);
     }
-    free(bufs); free(txts); free(lens);
+    free(slab); free(txts); free(lens); free(offs); free(cnts);
     return res;
 }
 
-static PyObject *py_tokenize_batch(PyObject *self, PyObject *arg) {
-    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
-    return py_tokenize_batch_impl(arg, 0);
+typedef struct {
+    PyObject_HEAD
+    TurboState st;
+} TurboEngineObject;
+
+static void engine_dealloc(TurboEngineObject *self) {
+    state_release(&self->st);
+    Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
-static PyObject *py_tokenize_batch_to_list(PyObject *self, PyObject *arg) {
-    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
-    return py_tokenize_batch_impl(arg, 1);
+static PyObject *engine_load_dat(TurboEngineObject *self, PyObject *args) {
+    return state_load_dat(&self->st, args);
 }
 
-static PyObject *py_get_hardware_info(PyObject *self, PyObject *args) {
+static PyObject *engine_tokenize(TurboEngineObject *self, PyObject *arg) {
+    return state_tokenize(&self->st, arg);
+}
+
+static PyObject *engine_tokenize_to_list(TurboEngineObject *self, PyObject *arg) {
+    return state_tokenize_to_list(&self->st, arg);
+}
+
+static PyObject *engine_tokenize_batch(TurboEngineObject *self, PyObject *arg) {
+    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
+    return state_tokenize_batch_impl(&self->st, arg, 0);
+}
+
+static PyObject *engine_tokenize_batch_to_list(TurboEngineObject *self, PyObject *arg) {
+    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
+    return state_tokenize_batch_impl(&self->st, arg, 1);
+}
+
+static PyObject *engine_close(TurboEngineObject *self, PyObject *args) {
+    state_release(&self->st);
+    Py_RETURN_NONE;
+}
+
+static PyObject *format_hw_info(uint32_t intcache_sz) {
     char brand[49] = {0};
 #if HAVE_X86
     unsigned int a = 0, b = 0, c = 0, d = 0;
@@ -1229,7 +1357,7 @@ static PyObject *py_get_hardware_info(PyObject *self, PyObject *args) {
 #endif
     if (!brand[0]) strcpy(brand, "Unknown CPU");
     char info[320];
-    snprintf(info, sizeof(info), "%s [Turbo/v6.1/%s/Pool=%d intcache=%u]",
+    snprintf(info, sizeof(info), "%s [Turbo/v6.2/%s/Pool=%d intcache=%u]",
              brand,
 #if HAVE_AVX512
              "AVX-512",
@@ -1239,8 +1367,60 @@ static PyObject *py_get_hardware_info(PyObject *self, PyObject *args) {
              "Scalar",
 #endif
              g_num_workers + 1,
-             g_intcache_sz);
+             intcache_sz);
     return PyUnicode_FromString(info);
+}
+
+static PyObject *engine_get_hardware_info(TurboEngineObject *self, PyObject *args) {
+    return format_hw_info(self->st.intcache_sz);
+}
+
+static PyMethodDef engine_methods[] = {
+    {"load_dat",               (PyCFunction)engine_load_dat,               METH_VARARGS, "Load DAT binary buffer"},
+    {"tokenize",               (PyCFunction)engine_tokenize,               METH_O,       "Tokenize str -> numpy.ndarray[int32]"},
+    {"tokenize_to_list",       (PyCFunction)engine_tokenize_to_list,       METH_O,       "Tokenize str -> list[int]"},
+    {"tokenize_batch",         (PyCFunction)engine_tokenize_batch,         METH_O,       "Batch tokenize -> list[numpy.ndarray[int32]]"},
+    {"tokenize_batch_to_list", (PyCFunction)engine_tokenize_batch_to_list, METH_O,       "Batch tokenize -> list[list[int]]"},
+    {"close",                  (PyCFunction)engine_close,                  METH_NOARGS,  "Release DAT buffer"},
+    {"get_hardware_info",      (PyCFunction)engine_get_hardware_info,      METH_NOARGS,  "Get CPU hardware telemetry"},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyTypeObject TurboEngineType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "crayon_turbo.Engine",
+    .tp_basicsize = sizeof(TurboEngineObject),
+    .tp_flags = Py_TPFLAGS_DEFAULT,
+    .tp_doc = "Independent CRAYON Turbo DAT tokenizer engine instance",
+    .tp_dealloc = (destructor)engine_dealloc,
+    .tp_methods = engine_methods,
+    .tp_new = PyType_GenericNew,
+};
+
+static PyObject *py_load_dat(PyObject *self, PyObject *args) {
+    return state_load_dat(&g_default_state, args);
+}
+
+static PyObject *py_tokenize(PyObject *self, PyObject *arg) {
+    return state_tokenize(&g_default_state, arg);
+}
+
+static PyObject *py_tokenize_to_list(PyObject *self, PyObject *arg) {
+    return state_tokenize_to_list(&g_default_state, arg);
+}
+
+static PyObject *py_tokenize_batch(PyObject *self, PyObject *arg) {
+    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
+    return state_tokenize_batch_impl(&g_default_state, arg, 0);
+}
+
+static PyObject *py_tokenize_batch_to_list(PyObject *self, PyObject *arg) {
+    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
+    return state_tokenize_batch_impl(&g_default_state, arg, 1);
+}
+
+static PyObject *py_get_hardware_info(PyObject *self, PyObject *args) {
+    return format_hw_info(g_default_state.intcache_sz);
 }
 
 static PyMethodDef methods[] = {
@@ -1256,7 +1436,7 @@ static PyMethodDef methods[] = {
 static struct PyModuleDef moduledef = {
     PyModuleDef_HEAD_INIT,
     "crayon_turbo",
-    "CRAYON Turbo Engine v6.1",
+    "CRAYON Turbo Engine v6.2",
     -1,
     methods,
     NULL,
@@ -1267,5 +1447,14 @@ static struct PyModuleDef moduledef = {
 
 PyMODINIT_FUNC PyInit_crayon_turbo(void) {
     import_array();
-    return PyModule_Create(&moduledef);
+    if (PyType_Ready(&TurboEngineType) < 0) return NULL;
+    PyObject *m = PyModule_Create(&moduledef);
+    if (!m) return NULL;
+    Py_INCREF(&TurboEngineType);
+    if (PyModule_AddObject(m, "Engine", (PyObject *)&TurboEngineType) < 0) {
+        Py_DECREF(&TurboEngineType);
+        Py_DECREF(m);
+        return NULL;
+    }
+    return m;
 }

@@ -79,8 +79,8 @@ python3 bench_turbo.py
 
 Measured on an **AMD EPYC 7713** container constrained to **1 physical core / 2 SMT threads** (`sched_getaffinity` = `{75, 203}`, AVX2, no GPU/AVX-512 present in environment):
 
-- `tok.encode_numpy()` (50k BYOV vocab, mixed English + Python code): **425.98M tokens/sec** (**825.5 MB/s**) at 1 MB; **420.63M tokens/sec** (**815.1 MB/s**) at 10 MB; **375.76M tokens/sec** at 100 KB; **286.14M tokens/sec** at 10 KB.
-- `tok.encode()` (`list[int]`): **220.61M tokens/sec** at 100 KB; **204.59M tokens/sec** at 1 MB; **100.80M tokens/sec** at 10 MB.
-- `tok.encode_batch()`: **264.28M tokens/sec** (`batch=1000`).
+- `tok.encode_numpy()` (50k BYOV vocab, mixed English + Python code): **373.91M tokens/sec** (**724.6 MB/s**) at 10 KB; **383.82M tokens/sec** (**743.8 MB/s**) at 100 KB; **390.72M tokens/sec** (**757.2 MB/s**) at 1 MB; **402.38M tokens/sec** (**779.8 MB/s**) at 10 MB.
+- `tok.encode()` (`list[int]`): **213.40M tokens/sec** at 10 KB; **216.10M tokens/sec** at 100 KB; **200.69M tokens/sec** at 1 MB; **93.88M tokens/sec** at 10 MB.
+- `tok.encode_batch()`: **249.06M tokens/sec** (`batch=100`); **266.59M tokens/sec** (`batch=1000`).
 
 Note: Multi-core host targets (800M–1.20B+ tokens/sec AVX2), AVX-512, and GPU targets (H100/H200/MI300X/B200) require hardware not exposed inside this 1-core/no-GPU container.

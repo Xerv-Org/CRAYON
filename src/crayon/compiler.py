@@ -73,6 +73,8 @@ def _detect_byte_mode(hf_data: Dict[str, Any], vocab: Dict[str, int]) -> str:
         return "byte_level"
     if any("▁" in t for t in sample):
         return "metaspace"
+    if any(t.startswith("##") and len(t) > 2 for t in sample):
+        return "wordpiece"
     return "none"
 
 
@@ -152,12 +154,24 @@ def _build_id_to_token(token_to_id: Dict[str, int]) -> List[str]:
     return table
 
 
-def _read_tokenizer_config(directory: Path, special_map: Dict[str, str]) -> Tuple[Optional[str], int, bool, bool]:
+def _infer_unk_id(token_to_id: Dict[str, int], special_map: Optional[Dict[str, str]] = None) -> int:
+    if special_map and "unk_token" in special_map and special_map["unk_token"] in token_to_id:
+        return token_to_id[special_map["unk_token"]]
+    for cand in ("<unk>", "<UNK>", "[UNK]"):
+        if cand in token_to_id:
+            return token_to_id[cand]
+    return 1
+
+
+def _read_tokenizer_config(
+    directory: Path, special_map: Dict[str, str]
+) -> Tuple[Optional[str], int, bool, bool, Optional[str]]:
     cfg_path = directory / "tokenizer_config.json"
     chat_template = None
     max_len = DEFAULT_MAX_LENGTH
     add_bos = False
     add_eos = False
+    byte_mode: Optional[str] = None
     if cfg_path.is_file():
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -177,9 +191,11 @@ def _read_tokenizer_config(directory: Path, special_map: Dict[str, str]) -> Tupl
                 max_len = ml
             add_bos = bool(cfg.get("add_bos_token", False))
             add_eos = bool(cfg.get("add_eos_token", False))
+            if isinstance(cfg.get("byte_mode"), str):
+                byte_mode = cfg["byte_mode"]
         except Exception:
             pass
-    return chat_template, max_len, add_bos, add_eos
+    return chat_template, max_len, add_bos, add_eos, byte_mode
 
 
 def _file_cache_key(path: Path, extra: str = "") -> str:
@@ -224,12 +240,12 @@ def _load_hf_tokenizer_json(path: Path, use_cache: bool) -> LoadedVocabulary:
     if isinstance(unk_tok, str):
         special_map["unk_token"] = unk_tok
 
-    chat_template, max_len, add_bos, add_eos = _read_tokenizer_config(path.parent, special_map)
+    chat_template, max_len, add_bos, add_eos, _ = _read_tokenizer_config(path.parent, special_map)
     for sp_tok in special_map.values():
         if sp_tok in token_to_id:
             special_ids.add(token_to_id[sp_tok])
 
-    unk_id = token_to_id.get(special_map.get("unk_token", "<unk>"), token_to_id.get("<UNK>", 1))
+    unk_id = _infer_unk_id(token_to_id, special_map)
 
     compile_entries: Dict[bytes, int] = {}
     for tok, tid in sorted(token_to_id.items(), key=lambda kv: kv[1]):
@@ -279,15 +295,17 @@ def _load_vocab_json(path: Path, use_cache: bool) -> LoadedVocabulary:
         raise ValueError(f"Unsupported JSON vocabulary format in {path}")
 
     token_to_id = {str(k): int(v) for k, v in raw_map.items()}
-    byte_mode = _detect_byte_mode({}, token_to_id)
     special_map: Dict[str, str] = {}
-    chat_template, max_len, add_bos, add_eos = _read_tokenizer_config(path.parent, special_map)
+    chat_template, max_len, add_bos, add_eos, cfg_byte_mode = _read_tokenizer_config(path.parent, special_map)
+    byte_mode = cfg_byte_mode or _detect_byte_mode({}, token_to_id)
     special_ids = {token_to_id[t] for t in special_map.values() if t in token_to_id}
-    unk_id = token_to_id.get(special_map.get("unk_token", "<unk>"), token_to_id.get("<UNK>", 1))
+    unk_id = _infer_unk_id(token_to_id, special_map)
 
     compile_entries: Dict[bytes, int] = {}
     for tok, tid in sorted(token_to_id.items(), key=lambda kv: kv[1]):
-        if byte_mode == "byte_level":
+        if tid in special_ids:
+            b = tok.encode("utf-8")
+        elif byte_mode == "byte_level":
             b = _bytelevel_token_to_bytes(tok)
         elif byte_mode == "metaspace":
             b = tok.replace("▁", " ").encode("utf-8")
@@ -350,12 +368,13 @@ def _load_vocab_txt(path: Path, use_cache: bool) -> LoadedVocabulary:
     tokens = [line.rstrip("\r\n") for line in path.read_text(encoding="utf-8").splitlines() if line.rstrip("\r\n")]
     token_to_id = {tok: i for i, tok in enumerate(tokens)}
     special_map: Dict[str, str] = {}
-    chat_template, max_len, add_bos, add_eos = _read_tokenizer_config(path.parent, special_map)
+    chat_template, max_len, add_bos, add_eos, cfg_byte_mode = _read_tokenizer_config(path.parent, special_map)
     for cand_key, cand_tok in (("unk_token", "[UNK]"), ("cls_token", "[CLS]"), ("sep_token", "[SEP]"), ("pad_token", "[PAD]"), ("mask_token", "[MASK]")):
         if cand_tok in token_to_id and cand_key not in special_map:
             special_map[cand_key] = cand_tok
     special_ids = {token_to_id[t] for t in special_map.values() if t in token_to_id}
-    unk_id = token_to_id.get(special_map.get("unk_token", "[UNK]"), 1)
+    unk_id = _infer_unk_id(token_to_id, special_map)
+    byte_mode = cfg_byte_mode or ("wordpiece" if any(t.startswith("##") and len(t) > 2 for t in tokens[:2000]) else "none")
     dat_buf, fh = _compile_or_load_cached(tokens, _file_cache_key(path, "txt"), use_cache)
     return LoadedVocabulary(
         id_to_token=tokens,
@@ -364,6 +383,7 @@ def _load_vocab_txt(path: Path, use_cache: bool) -> LoadedVocabulary:
         special_tokens_map=special_map,
         special_ids=special_ids,
         unk_token_id=unk_id,
+        byte_mode=byte_mode,
         chat_template=chat_template,
         model_max_length=max_len,
         add_bos_token=add_bos,
@@ -395,6 +415,7 @@ def _load_dat_file(path: Path) -> LoadedVocabulary:
         id_to_token=id_to_token,
         token_to_id=token_to_id,
         dat_buffer=mm,
+        unk_token_id=_infer_unk_id(token_to_id),
         name_or_path=str(path),
         _file_ref=fh,
     )
@@ -473,6 +494,7 @@ def load_byov(
             id_to_token=_build_id_to_token(token_to_id),
             token_to_id=token_to_id,
             dat_buffer=dat_buf,
+            unk_token_id=_infer_unk_id(token_to_id),
             raw_bytes_tokens=raw_bytes_tokens,
             byte_mode="raw_bytes" if raw_bytes_tokens else "none",
             _file_ref=fh,
@@ -499,6 +521,7 @@ def load_byov(
             id_to_token=id_to_token,
             token_to_id=token_to_id,
             dat_buffer=dat_buf,
+            unk_token_id=_infer_unk_id(token_to_id),
             raw_bytes_tokens=raw_bytes_tokens,
             byte_mode="raw_bytes" if raw_bytes_tokens else "none",
             _file_ref=fh,

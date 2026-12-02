@@ -136,6 +136,7 @@ class TestHFVllmSGLangCompatibility(unittest.TestCase):
         self.tok.save_pretrained(out_dir)
         reloaded = CrayonTokenizer.from_pretrained(out_dir, use_cache=False)
         self.assertEqual(reloaded.bos_token, "<s>")
+        self.assertEqual(reloaded.get_info()["byte_mode"], "byte_level")
         self.assertEqual(reloaded.encode("hello"), [2, 6])
         reloaded.close()
 

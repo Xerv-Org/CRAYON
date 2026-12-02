@@ -56,9 +56,10 @@ class CrayonTokenizer:
             raise ValueError(f"Invalid device: {device!r}")
 
         self._lock = threading.RLock()
-        self._turbo = get_turbo_backend()
-        if self._turbo is None:
+        turbo_mod = get_turbo_backend()
+        if turbo_mod is None:
             raise ImportError("crayon_turbo native extension is not available")
+        self._turbo = turbo_mod.Engine() if hasattr(turbo_mod, "Engine") else turbo_mod
 
         self._gpu_backend: Optional[Any] = None
         self._requested_device = device
@@ -380,6 +381,18 @@ class CrayonTokenizer:
         return_tensors: Optional[str] = None,
         **kwargs: Any,
     ) -> Any:
+        if (
+            text_pair is None
+            and not padding
+            and not truncation
+            and not return_tensors
+            and isinstance(text, str)
+            and self.device == "cpu"
+            and (not add_special_tokens or (not self.add_bos_token and not self.add_eos_token))
+        ):
+            self._require_loaded()
+            return self._turbo.tokenize_to_list(text)
+
         ids, _, _ = self._prepare_pair_ids(text, text_pair, add_special_tokens, truncation, max_length)
 
         if padding:
@@ -735,6 +748,8 @@ class CrayonTokenizer:
             "add_eos_token": self.add_eos_token,
             **self.special_tokens_map,
         }
+        if self._byte_mode != "none":
+            cfg["byte_mode"] = self._byte_mode
         if self.chat_template:
             cfg["chat_template"] = self.chat_template
         cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -753,6 +768,8 @@ class CrayonTokenizer:
 
     def close(self) -> None:
         with self._lock:
+            if hasattr(self._turbo, "close"):
+                self._turbo.close()
             if self._vocab_state is not None:
                 self._vocab_state.close()
                 self._vocab_state = None
