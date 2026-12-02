@@ -1,3 +1,0 @@
-"""
-Binary vocabulary data package.
-"""

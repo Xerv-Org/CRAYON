@@ -1,122 +1,173 @@
 /*
- * CRAYON TURBO ENGINE v5.7.16 (Two-Level L1+L2 Word Cache)
- * ==============================================================================
- * Target: >= 120M tokens/sec on all real-world text, all sizes.
+ * CRAYON TURBO ENGINE v6.1
+ * ========================
+ * High-throughput SIMD (AVX2 / AVX-512) + Multi-Worker DAT Tokenizer.
  *
  * Architecture:
- *  1. BYTE LUT + PAIR LUT: O(1) for single-char and 2-char tokens.
- *  2. UNIFIED WORD SCANNER: AVX2 _mm256_movemask_epi8 boundary detection.
- *  3. L2-RESIDENT 2-WAY SET-ASSOCIATIVE WORD CACHE:
- *     - 4K sets × 2 ways = 8K entries × 32B = 256KB total.
- *     - Fits ENTIRELY in L2 cache (256KB). Access = ~12 cycles, not ~40 (L3).
- *     - 8K entries with Zipf word frequency → ~95% hit rate.
- *     - Cache miss falls through to DAT trie (only ~5% of lookups).
- *  4. OMP: 8KB threshold, max_t×4 chunks with pre-sized merge.
- *  5. NUMPY OUTPUT: zero per-token Python allocation.
- *  6. PRE-BAKED INT CACHE: O(1) list output.
+ *  - 64-byte SIMD block bitmask scanner (AVX2 32B / AVX-512 64B) with tzcnt/ctzll.
+ *  - Branchless 1..16-byte word key extraction + SSE4.2 hardware CRC32C hashing.
+ *  - Direct-mapped 16KB L1d-resident word cache + 2-way L3-resident L2 word cache.
+ *  - Compile-time specialized hot loops (space_prefix=0/1, has_caw=0/1).
+ *  - Pre-sized output buffers (tokens <= bytes): zero bounds checks in hot loop.
+ *  - Persistent spin+sem_wait worker pool with CPU affinity awareness.
  */
 
+#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #define PY_SSIZE_T_CLEAN
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 
 #include <Python.h>
 #include <numpy/arrayobject.h>
 
-#include <stdint.h>
-#include <string.h>
-#include <stdlib.h>
-#include <stdio.h>
-
-#ifdef _OPENMP
-  #include <omp.h>
-#endif
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
-/* ── SIMD ────────────────────────────────────────────────────── */
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
   #define HAVE_X86 1
-  #ifndef _MSC_VER
-    #include <cpuid.h>
-  #else
-    #include <intrin.h>
-  #endif
+  #include <cpuid.h>
+  #include <immintrin.h>
   #ifdef __AVX2__
-    #include <immintrin.h>
     #define HAVE_AVX2 1
   #else
     #define HAVE_AVX2 0
   #endif
+  #if defined(__AVX512F__) && defined(__AVX512BW__)
+    #define HAVE_AVX512 1
+  #else
+    #define HAVE_AVX512 0
+  #endif
 #else
   #define HAVE_X86 0
   #define HAVE_AVX2 0
+  #define HAVE_AVX512 0
 #endif
 
-/* ══════════════════════════════════════════════════════════════
- *  L2-RESIDENT 2-Way Set-Associative Word Cache
- *  ─────────────────────────────────────────────
- *  4K sets × 2 ways × 32 bytes/entry = 256KB total.
- *  This fits ENTIRELY in the L2 cache (256KB per core).
- *  L2 access = ~12 cycles vs L3 = ~40 cycles = 3.3x faster.
- *
- *  With Zipf word frequency distribution, top 8K words cover
- *  ~95% of all word occurrences → 95% L2 hit rate.
- * ══════════════════════════════════════════════════════════════ */
-#define WC_SETS_SHIFT   16
-#define WC_SETS         (1u << WC_SETS_SHIFT)   /* 64K sets = 4MB L3 cache */
-#define WC_SET_MASK     (WC_SETS - 1)
-#define WC_WAYS         2
-#define WC_TOTAL        (WC_SETS * WC_WAYS)     /* 128K entries = 4MB total */
+#if defined(__GNUC__) || defined(__clang__)
+  #define LIKELY(x)   __builtin_expect(!!(x), 1)
+  #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+  #define FORCE_INLINE static inline __attribute__((always_inline))
+#else
+  #define LIKELY(x)   (x)
+  #define UNLIKELY(x) (x)
+  #define FORCE_INLINE static inline
+#endif
 
-#define L1_SETS         1024u
-#define L1_SET_MASK     (L1_SETS - 1u)
-/* g_wc_gen is bumped in load_dat(); triggers lazy L1 clear on next call. */
-static uint32_t g_wc_gen = 0;
+/* ── Cache & Pool Constants ─────────────────────────────────── */
+#define L1_SETS         512u
+#define L1_SET_MASK     (L1_SETS - 1u)          /* 512 * 32B = 16KB direct-mapped (L1d-resident) */
+#define L2_SETS_SHIFT   15
+#define L2_SETS         (1u << L2_SETS_SHIFT)   /* 32K * 2 * 32B = 2MB per worker */
+#define L2_SET_MASK     (L2_SETS - 1u)
+#define WC_WAYS         2u
+#define L1_TOTAL        L1_SETS
+#define L2_TOTAL        (L2_SETS * WC_WAYS)
+
+#define MAX_WORD_LEN    128
+#define MAX_WORKERS     64
+#define MIN_CHUNK_BYTES (32 * 1024)
+#define SPIN_ITERS      80000
 
 typedef struct {
-    uint64_t key;       /* hash with len in top 8 bits; 0 = unused */
-    int32_t  ids[4];    /* up to 4 token IDs; unused = -1 */
-    int32_t  ntoks;     /* 0 = unused/uncacheable, 1-4 = valid count */
-    int32_t  _pad;      /* pad to exactly 32 bytes */
-} WCEntry;  /* 32 bytes. 2 entries = 64 bytes = 1 cache line. */
+    uint64_t v0;
+    uint64_t v1;
+    int32_t  ids[3];
+    uint8_t  ntoks;
+    uint8_t  wlen;
+    uint16_t _pad;
+} L1Entry; /* 32 bytes: exact <=16-byte word match */
 
-/* L1 word cache: thread-local per-thread hot word cache.
- * Placed after WCEntry typedef so the array type is known.
- * ~10-cycle L2 access vs ~30-cycle L3 for the 64K-set main cache. */
-static __thread uint32_t tl_l1_gen;
-static __thread WCEntry  tl_l1wc[L1_SETS * WC_WAYS];  /* 64KB per thread */
+typedef struct {
+    uint64_t key;
+    int32_t  ids[4];
+    int32_t  ntoks;
+    int32_t  _pad;
+} WCEntry; /* 32 bytes: 2 ways = 64-byte cache line */
 
+typedef struct {
+    int32_t *d;
+    size_t   n;
+    size_t   cap;
+} TBuf;
 
-/* ══════════════════════════════════════════════════════════════
- *  Global DAT State
- * ══════════════════════════════════════════════════════════════ */
-#define MAX_WORD_LEN    128
-#define UNK_ID          1
-#define INIT_OUT_CAP    (1 << 18)
+static const uint64_t M16[17][2] = {
+    {0x0000000000000000ULL, 0x0000000000000000ULL},
+    {0x00000000000000FFULL, 0x0000000000000000ULL},
+    {0x000000000000FFFFULL, 0x0000000000000000ULL},
+    {0x0000000000FFFFFFULL, 0x0000000000000000ULL},
+    {0x00000000FFFFFFFFULL, 0x0000000000000000ULL},
+    {0x000000FFFFFFFFFFULL, 0x0000000000000000ULL},
+    {0x0000FFFFFFFFFFFFULL, 0x0000000000000000ULL},
+    {0x00FFFFFFFFFFFFFFULL, 0x0000000000000000ULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x0000000000000000ULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x00000000000000FFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x000000000000FFFFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x0000000000FFFFFFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x00000000FFFFFFFFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x000000FFFFFFFFFFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x0000FFFFFFFFFFFFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0x00FFFFFFFFFFFFFFULL},
+    {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL},
+};
 
+/* ── Global DAT State ───────────────────────────────────────── */
 static const int32_t *g_base   = NULL;
 static const int32_t *g_check  = NULL;
 static const int32_t *g_values = NULL;
 static uint32_t       g_size   = 0;
+static int32_t        g_unk_id = 1;
 
 static int32_t g_byte_lut[256];
-static int32_t g_pair_lut[65536];
+static int32_t g_fast_sep_lut[256];
+static uint8_t g_isword[256];
+static uint8_t g_can_extend[256];
+static uint8_t g_has_space_prefix = 0;
+static uint8_t g_cross_after_word[256];
+static uint8_t g_has_caw = 0;
 
 static Py_buffer g_pybuf;
 static int       g_pybuf_held = 0;
 static PyObject *g_buf_owner  = NULL;
 
-/* ── Pre-baked int cache ────────────────────────────────────── */
 static PyObject **g_intcache    = NULL;
 static uint32_t   g_intcache_sz = 0;
 
+static atomic_uint g_wc_gen = 1;
+
+/* ── Output Buffer Helpers ──────────────────────────────────── */
+static inline int tb_ensure(TBuf *b, size_t need) {
+    if (LIKELY(b->cap >= need)) return 0;
+    size_t ncap = b->cap ? b->cap : 4096;
+    while (ncap < need) ncap *= 2;
+    int32_t *nd = (int32_t *)realloc(b->d, ncap * sizeof(int32_t));
+    if (!nd) return -1;
+    b->d = nd;
+    b->cap = ncap;
+    return 0;
+}
+
+static inline void tb_free(TBuf *b) {
+    free(b->d);
+    b->d = NULL;
+    b->n = 0;
+    b->cap = 0;
+}
+
+/* ── Int Cache ──────────────────────────────────────────────── */
 static void _free_intcache(void) {
     if (g_intcache) {
         for (uint32_t i = 0; i < g_intcache_sz; ++i)
             Py_XDECREF(g_intcache[i]);
         free(g_intcache);
-        g_intcache = NULL; g_intcache_sz = 0;
+        g_intcache = NULL;
+        g_intcache_sz = 0;
     }
 }
 
@@ -128,7 +179,9 @@ static int _build_intcache(uint32_t vsz) {
         g_intcache[i] = PyLong_FromLong((long)i);
         if (!g_intcache[i]) {
             for (uint32_t j = 0; j < i; ++j) Py_DECREF(g_intcache[j]);
-            free(g_intcache); g_intcache = NULL; g_intcache_sz = 0;
+            free(g_intcache);
+            g_intcache = NULL;
+            g_intcache_sz = 0;
             return -1;
         }
     }
@@ -136,132 +189,152 @@ static int _build_intcache(uint32_t vsz) {
     return 0;
 }
 
-static void _build_byte_lut(void) {
+/* ── Lookup Table Builders ──────────────────────────────────── */
+static void _build_isword(void) {
+    for (int c = 0; c < 256; ++c) {
+        g_isword[c] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c >= 0x80) ? 1 : 0;
+    }
+}
+
+static void _build_luts(void) {
+    memset(g_can_extend, 0, sizeof(g_can_extend));
+    memset(g_cross_after_word, 0, sizeof(g_cross_after_word));
+    g_has_space_prefix = 0;
+    g_has_caw = 0;
+
+    int32_t root_children[256];
     for (int c = 0; c < 256; ++c) {
         int32_t nx = g_base[0] + c;
-        g_byte_lut[c] = ((uint32_t)nx < g_size && g_check[nx] == 0 && g_values[nx] != -1)
-                        ? g_values[nx] : -1;
-    }
-}
-
-static void _build_pair_lut(void) {
-    for (int c0 = 0; c0 < 256; ++c0) {
-        int32_t nx1 = g_base[0] + c0;
-        if ((uint32_t)nx1 < g_size && g_check[nx1] == 0) {
-            for (int c1 = 0; c1 < 256; ++c1) {
-                int32_t nx2 = g_base[nx1] + c1;
-                if ((uint32_t)nx2 < g_size && g_check[nx2] == nx1 && g_values[nx2] != -1)
-                    g_pair_lut[(c0 << 8) | c1] = g_values[nx2];
-                else
-                    g_pair_lut[(c0 << 8) | c1] = -1;
-            }
+        if (nx > 0 && (uint32_t)nx < g_size && g_check[nx] == 0) {
+            root_children[c] = nx;
+            g_byte_lut[c] = (g_values[nx] != -1) ? g_values[nx] : -1;
         } else {
-            for (int c1 = 0; c1 < 256; ++c1)
-                g_pair_lut[(c0 << 8) | c1] = -1;
+            root_children[c] = -1;
+            g_byte_lut[c] = -1;
+        }
+    }
+
+    for (int c0 = 0; c0 < 256; ++c0) {
+        int32_t nx1 = root_children[c0];
+        if (nx1 > 0) {
+            int32_t b1 = g_base[nx1];
+            for (int c1 = 0; c1 < 256; ++c1) {
+                int32_t nx2 = b1 + c1;
+                if (nx2 > 0 && (uint32_t)nx2 < g_size && g_check[nx2] == nx1) {
+                    g_can_extend[c0] = 1;
+                    if (c0 == ' ' && g_isword[c1]) {
+                        g_has_space_prefix = 1;
+                        break;
+                    }
+                    if (c0 != ' ') break;
+                }
+            }
+        }
+    }
+
+    for (uint32_t i = 1; i < g_size; ++i) {
+        int32_t p = g_check[i];
+        if (p > 0 && (uint32_t)p < g_size) {
+            int32_t c = (int32_t)i - g_base[p];
+            if ((uint32_t)c < 256u && !g_isword[c]) {
+                int32_t gp = g_check[p];
+                if (gp >= 0 && (uint32_t)gp < g_size) {
+                    int32_t pc = p - g_base[gp];
+                    if ((uint32_t)pc < 256u && g_isword[pc]) {
+                        g_cross_after_word[c] = 1;
+                        g_has_caw = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int c = 0; c < 256; ++c) {
+        if (!g_isword[c] && !g_can_extend[c]) {
+            g_fast_sep_lut[c] = (g_byte_lut[c] >= 0) ? g_byte_lut[c] : g_unk_id;
+        } else {
+            g_fast_sep_lut[c] = -1;
         }
     }
 }
 
-/* ── Per-thread word cache management ────────────────────── */
-#define MAX_PAR_THREADS 16
-static WCEntry *g_par_wc[MAX_PAR_THREADS];
-
-static void _init_wc(WCEntry *wc) {
-    memset(wc, 0, WC_TOTAL * sizeof(WCEntry));
-}
-
-static void _ensure_par_caches(void) {
-    for (int i = 0; i < MAX_PAR_THREADS; ++i) {
-        if (!g_par_wc[i]) {
-            g_par_wc[i] = (WCEntry *)calloc(WC_TOTAL, sizeof(WCEntry));
-        }
-    }
-}
-
-static __thread WCEntry *g_tl_wc   = NULL;
-static __thread int      g_tl_init = 0;
-
-static WCEntry *_get_tl_wc(void) {
-    if (__builtin_expect(!g_tl_init, 0)) {
-        g_tl_wc = (WCEntry *)calloc(WC_TOTAL, sizeof(WCEntry));
-        g_tl_init = 1;
-    }
-    return g_tl_wc;
-}
-
-static void _clear_par_caches(void) {
-    for (int i = 0; i < MAX_PAR_THREADS; ++i) {
-        if (g_par_wc[i]) _init_wc(g_par_wc[i]);
-    }
-    if (g_tl_wc) _init_wc(g_tl_wc);
-    g_tl_init = (g_tl_wc != NULL);
-}
-
-/* ══════════════════════════════════════════════════════════════
- *  Hash Function
- * ══════════════════════════════════════════════════════════════ */
-static uint8_t g_isword[256];
-
-static void _build_isword(void) {
-    for (int c = 0; c < 256; ++c)
-        g_isword[c] = ((c>='a'&&c<='z')||(c>='A'&&c<='Z')||
-                       (c>='0'&&c<='9')||c=='_'||c>=0x80) ? 1 : 0;
+/* ── Hash Functions ─────────────────────────────────────────── */
+static inline uint32_t hash16_fast(uint64_t v0, uint64_t v1, size_t wl) {
+#if HAVE_X86 && defined(__SSE4_2__)
+    uint64_t h0 = __builtin_ia32_crc32di((uint64_t)wl, v0);
+    uint64_t h1 = __builtin_ia32_crc32di(0x517cc1b727220a95ULL, v1);
+    return (uint32_t)(h0 ^ (h1 * 0x9e3779b1U));
+#else
+    uint64_t h = v0 ^ (v1 * 1099511628211ULL) ^ ((uint64_t)wl << 56);
+    h *= 11400714819323198485ULL;
+    return (uint32_t)(h >> 32);
+#endif
 }
 
 static inline uint64_t word_key(const uint8_t * restrict d, size_t n) {
-    uint64_t h;
-    if (n <= 7) {
-        uint64_t v = 0; memcpy(&v, d, n);
-        h = v | ((uint64_t)n << 56);
-    } else if (n <= 15) {
-        uint64_t v1, v2 = 0;
-        memcpy(&v1, d, 8); memcpy(&v2, d + 8, n - 8);
-        h = v1 ^ (v2 * 1099511628211ULL);
-        h ^= (h >> 33); h *= 0xff51afd7ed558ccdULL; h ^= (h >> 33);
-        h = (h & 0x00FFFFFFFFFFFFFFULL) | ((uint64_t)n << 56);
-    } else {
-        h = 14695981039346656037ULL;
-        for (size_t i = 0; i < n; ++i) {
-            h ^= (uint64_t)d[i];
-            h *= 1099511628211ULL;
-        }
-        h ^= (h >> 33); h *= 0xff51afd7ed558ccdULL; h ^= (h >> 33);
-        h = (h & 0x00FFFFFFFFFFFFFFULL) | ((uint64_t)n << 56);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t)d[i];
+        h *= 1099511628211ULL;
     }
-    return h;
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return (h & 0x00FFFFFFFFFFFFFFULL) | ((uint64_t)n << 56);
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  AVX2 Boundary Scanners
- * ══════════════════════════════════════════════════════════════ */
-#if HAVE_AVX2
+/* ── SIMD Scanners ──────────────────────────────────────────── */
+#if HAVE_AVX512
+static inline uint64_t _wc_mask64(const uint8_t *p) {
+    __m512i c = _mm512_loadu_si512((const void *)p);
+    __mmask64 m =
+        (_mm512_cmpge_epi8_mask(c, _mm512_set1_epi8('A')) & _mm512_cmple_epi8_mask(c, _mm512_set1_epi8('Z'))) |
+        (_mm512_cmpge_epi8_mask(c, _mm512_set1_epi8('a')) & _mm512_cmple_epi8_mask(c, _mm512_set1_epi8('z'))) |
+        (_mm512_cmpge_epi8_mask(c, _mm512_set1_epi8('0')) & _mm512_cmple_epi8_mask(c, _mm512_set1_epi8('9'))) |
+        _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8('_')) |
+        _mm512_cmplt_epi8_mask(c, _mm512_setzero_si512());
+    return (uint64_t)m;
+}
+#endif
 
-static inline int _wc_mask32(__m256i c) {
-    __m256i wu = _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8('A'-1)),
-                                   _mm256_cmpgt_epi8(_mm256_set1_epi8('Z'+1), c));
-    __m256i wl = _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8('a'-1)),
-                                   _mm256_cmpgt_epi8(_mm256_set1_epi8('z'+1), c));
-    __m256i wd = _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8('0'-1)),
-                                   _mm256_cmpgt_epi8(_mm256_set1_epi8('9'+1), c));
+#if HAVE_AVX2
+static inline uint32_t _wc_mask32(const uint8_t *p) {
+    __m256i c = _mm256_loadu_si256((const __m256i *)p);
+    __m256i wu = _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8('A' - 1)),
+                                  _mm256_cmpgt_epi8(_mm256_set1_epi8('Z' + 1), c));
+    __m256i wl = _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8('a' - 1)),
+                                  _mm256_cmpgt_epi8(_mm256_set1_epi8('z' + 1), c));
+    __m256i wd = _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8('0' - 1)),
+                                  _mm256_cmpgt_epi8(_mm256_set1_epi8('9' + 1), c));
     __m256i ws = _mm256_cmpeq_epi8(c, _mm256_set1_epi8('_'));
     __m256i wh = _mm256_cmpgt_epi8(_mm256_setzero_si256(), c);
-    return _mm256_movemask_epi8(_mm256_or_si256(
+    return (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(
         _mm256_or_si256(_mm256_or_si256(wu, wl), _mm256_or_si256(wd, ws)), wh));
 }
 
+#if !HAVE_AVX512
+static inline uint64_t _wc_mask64(const uint8_t *p) {
+    uint64_t lo = (uint64_t)_wc_mask32(p);
+    uint64_t hi = (uint64_t)_wc_mask32(p + 32);
+    return lo | (hi << 32);
+}
+#endif
+
 static size_t find_nonword(const uint8_t *t, size_t p, size_t n) {
     while (p + 32 <= n) {
-        int b = _wc_mask32(_mm256_loadu_si256((const __m256i*)(t+p)));
-        if (b != -1) return p + (size_t)__builtin_ctz(~b);
+        uint32_t b = _wc_mask32(t + p);
+        if (b != 0xFFFFFFFFu) return p + (size_t)__builtin_ctz(~b);
         p += 32;
     }
     const uint8_t *iw = g_isword;
     for (; p < n; ++p) { if (!iw[t[p]]) break; }
     return p;
 }
+
 static size_t find_word(const uint8_t *t, size_t p, size_t n) {
     while (p + 32 <= n) {
-        int b = _wc_mask32(_mm256_loadu_si256((const __m256i*)(t+p)));
+        uint32_t b = _wc_mask32(t + p);
         if (b != 0) return p + (size_t)__builtin_ctz(b);
         p += 32;
     }
@@ -269,708 +342,930 @@ static size_t find_word(const uint8_t *t, size_t p, size_t n) {
     for (; p < n; ++p) { if (iw[t[p]]) break; }
     return p;
 }
-
-#else /* scalar */
-
+#else
 static size_t find_nonword(const uint8_t *t, size_t p, size_t n) {
     const uint8_t *iw = g_isword;
     for (; p < n; ++p) { if (!iw[t[p]]) break; }
     return p;
 }
+
 static size_t find_word(const uint8_t *t, size_t p, size_t n) {
     const uint8_t *iw = g_isword;
     for (; p < n; ++p) { if (iw[t[p]]) break; }
     return p;
 }
-
 #endif
 
-/* ══════════════════════════════════════════════════════════════
- *  Growable output buffer
- * ══════════════════════════════════════════════════════════════ */
-typedef struct { int32_t *d; size_t n, cap; } TBuf;
-
-static inline void tb_init(TBuf *b, size_t cap) {
-    size_t alloc = (cap > 64) ? cap : INIT_OUT_CAP;
-    b->d   = (int32_t *)malloc(alloc * sizeof(int32_t));
-    b->n   = 0;
-    b->cap = b->d ? alloc : 0;
-}
-static inline void tb_free(TBuf *b) { free(b->d); b->d=NULL; b->n=b->cap=0; }
-
-/* ══════════════════════════════════════════════════════════════
- *  DAT Longest-Match
- * ══════════════════════════════════════════════════════════════ */
+/* ── DAT Longest-Match ──────────────────────────────────────── */
 static inline int dat_match(const uint8_t * restrict t, size_t end, size_t pos,
-                             int32_t * restrict out) {
-    const int32_t *base=g_base, *check=g_check, *values=g_values;
-    uint32_t sz=g_size;
-    int32_t node=0, best=-1; int blen=0;
+                            int32_t * restrict out) {
+    const int32_t *base = g_base, *check = g_check, *values = g_values;
+    uint32_t sz = g_size;
+    int32_t node = 0, best = -1;
+    int blen = 0;
 
-    if (__builtin_expect(pos < end, 1)) {
+    if (LIKELY(pos < end)) {
         int32_t nx = base[0] + t[pos];
-        if (__builtin_expect((uint32_t)nx < sz && check[nx] == 0, 1)) {
+        if (LIKELY(nx > 0 && (uint32_t)nx < sz && check[nx] == 0)) {
             node = nx;
             int32_t v = values[node];
             if (v != -1) { best = v; blen = 1; }
 
             for (size_t i = pos + 1; i < end; ++i) {
                 nx = base[node] + t[i];
-                if (__builtin_expect((uint32_t)nx >= sz || check[nx] != node, 0)) break;
+                if (UNLIKELY(nx <= 0 || (uint32_t)nx >= sz || check[nx] != node)) break;
                 node = nx;
                 v = values[node];
                 if (v != -1) { best = v; blen = (int)(i - pos) + 1; }
             }
         }
     }
-    *out = best; return blen;
+    *out = best;
+    return blen;
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Core Tokenize Loop  (v5.7.15 — L2-resident cache, no prefetch overhead)
- * ══════════════════════════════════════════════════════════════ */
-static void tokenize_one(const uint8_t * restrict text, size_t len,
-                          TBuf * restrict out, WCEntry * restrict wc) {
-    /* Lazily clear L1 cache when vocabulary changes */
-    if (__builtin_expect(tl_l1_gen != g_wc_gen, 0)) {
-        memset(tl_l1wc, 0, sizeof(tl_l1wc));
-        tl_l1_gen = g_wc_gen;
-    }
-    WCEntry * restrict l1wc = tl_l1wc;
+/* ── Per-Worker State ───────────────────────────────────────── */
+typedef struct {
+    _Alignas(64) L1Entry l1[L1_TOTAL];
+    WCEntry *l2;
+    TBuf     out;
+    uint32_t wc_gen;
+} WorkerCache;
 
-    size_t pos = 0;
+static WorkerCache *g_wcache[MAX_WORKERS + 1];
+
+static WorkerCache *_get_worker_cache(int idx) {
+    WorkerCache *wc = g_wcache[idx];
+    if (UNLIKELY(!wc)) {
+        if (posix_memalign((void **)&wc, 64, sizeof(WorkerCache)) != 0) return NULL;
+        memset(wc, 0, sizeof(WorkerCache));
+        if (posix_memalign((void **)&wc->l2, 64, L2_TOTAL * sizeof(WCEntry)) != 0) {
+            free(wc);
+            return NULL;
+        }
+        memset(wc->l2, 0, L2_TOTAL * sizeof(WCEntry));
+        wc->wc_gen = atomic_load_explicit(&g_wc_gen, memory_order_acquire);
+        g_wcache[idx] = wc;
+    }
+    return wc;
+}
+
+/* ── Specialized Core Loop ──────────────────────────────────── */
+FORCE_INLINE void tokenize_core(const uint8_t * restrict text, size_t len,
+                                TBuf * restrict out, WorkerCache * restrict wcache,
+                                const int space_prefix, const int has_caw) {
+    uint32_t cur_gen = atomic_load_explicit(&g_wc_gen, memory_order_relaxed);
+    if (UNLIKELY(wcache->wc_gen != cur_gen)) {
+        memset(wcache->l1, 0, sizeof(wcache->l1));
+        memset(wcache->l2, 0, L2_TOTAL * sizeof(WCEntry));
+        wcache->wc_gen = cur_gen;
+    }
+
+    L1Entry * restrict l1 = wcache->l1;
+    WCEntry * restrict l2 = wcache->l2;
     const int32_t * restrict blut = g_byte_lut;
+    const int32_t * restrict fsep = g_fast_sep_lut;
     const uint8_t * restrict isw_lut = g_isword;
+    const uint8_t * restrict ce = g_can_extend;
+    const uint8_t * restrict caw = g_cross_after_word;
+    const int32_t unk = g_unk_id;
 
-    int32_t * restrict obase = out->d;
-    size_t ocap = out->cap;
-    int32_t * restrict op = obase + out->n;
+    int32_t * restrict op = out->d + out->n;
+    size_t pos = 0;
 
-#define FAST_PUSH(val) do { \
-        size_t on = (size_t)(op - obase); \
-        if (__builtin_expect(on >= ocap, 0)) { \
-            ocap = ocap ? ocap * 2 : 1024; \
-            obase = (int32_t*)realloc(obase, ocap * 4); \
-            op = obase + on; \
+#if HAVE_AVX2 || HAVE_AVX512
+    size_t blk_base = 0;
+    size_t blk_end = 0;
+    uint64_t blk_mask = 0;
+#endif
+
+#define NEXT_WORD_END(start_pos, out_we) do { \
+    size_t _sp = (start_pos); \
+    if (LIKELY(_sp + 64 <= len)) { \
+        if (UNLIKELY(_sp >= blk_end)) { \
+            blk_base = _sp; \
+            blk_end  = _sp + 64; \
+            blk_mask = _wc_mask64(text + _sp); \
         } \
-        *op++ = (val); \
-    } while(0)
+        size_t _off = _sp - blk_base; \
+        uint64_t _inv = (~blk_mask) >> _off; \
+        if (LIKELY(_inv != 0)) { \
+            size_t _tz = (size_t)__builtin_ctzll(_inv); \
+            if (LIKELY(_off + _tz < 64)) { \
+                (out_we) = _sp + _tz; \
+            } else { \
+                (out_we) = find_nonword(text, blk_end, len); \
+            } \
+        } else { \
+            (out_we) = find_nonword(text, blk_end, len); \
+        } \
+    } else { \
+        (out_we) = find_nonword(text, _sp, len); \
+    } \
+} while (0)
 
-#define FUSE_SEPARATOR \
-    while (__builtin_expect(pos < len, 1)) { \
-        uint8_t _nc = text[pos]; \
-        if (isw_lut[_nc]) break; \
-        int32_t _lt = blut[_nc]; \
-        if (__builtin_expect(_lt >= 0, 1)) { FAST_PUSH(_lt); pos++; } \
-        else break; \
-    }
+#define WORD_LOOKUP_AND_EMIT(ws_val, we_val) do { \
+    size_t _ws = (ws_val); \
+    size_t _we = (we_val); \
+    size_t _wl = _we - _ws; \
+    if (LIKELY(_wl <= 16 && _ws + 16 <= len)) { \
+        uint64_t _v0, _v1; \
+        memcpy(&_v0, text + _ws, 8); \
+        memcpy(&_v1, text + _ws + 8, 8); \
+        _v0 &= M16[_wl][0]; \
+        _v1 &= M16[_wl][1]; \
+        uint32_t _h = hash16_fast(_v0, _v1, _wl); \
+        L1Entry * restrict _l1e = &l1[_h & L1_SET_MASK]; \
+        if (LIKELY(_l1e->v0 == _v0 && _l1e->v1 == _v1 && _l1e->wlen == (uint8_t)_wl)) { \
+            uint8_t _nt = _l1e->ntoks; \
+            if (LIKELY(_nt == 1)) { \
+                *op++ = _l1e->ids[0]; \
+            } else { \
+                *op++ = _l1e->ids[0]; \
+                *op++ = _l1e->ids[1]; \
+                if (_nt == 3) *op++ = _l1e->ids[2]; \
+            } \
+            break; \
+        } \
+        uint64_t _key = ((uint64_t)_h) | ((uint64_t)_wl << 56) | ((_v0 ^ _v1) << 32); \
+        uint32_t _si = (_h ^ (_h >> 15)) & L2_SET_MASK; \
+        WCEntry *_e0 = &l2[_si * 2], *_e1 = _e0 + 1; \
+        if (LIKELY(_e0->key == _key && _e0->ntoks > 0)) { \
+            int _nt = _e0->ntoks; \
+            *op++ = _e0->ids[0]; \
+            if (_nt >= 2) *op++ = _e0->ids[1]; \
+            if (_nt >= 3) *op++ = _e0->ids[2]; \
+            if (_nt == 4) *op++ = _e0->ids[3]; \
+            if (_nt <= 3) { \
+                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; _l1e->ntoks = (uint8_t)_nt; \
+                _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2]; \
+            } \
+            break; \
+        } \
+        if (UNLIKELY(_e1->key == _key && _e1->ntoks > 0)) { \
+            WCEntry _tmp = *_e0; *_e0 = *_e1; *_e1 = _tmp; \
+            int _nt = _e0->ntoks; \
+            *op++ = _e0->ids[0]; \
+            if (_nt >= 2) *op++ = _e0->ids[1]; \
+            if (_nt >= 3) *op++ = _e0->ids[2]; \
+            if (_nt == 4) *op++ = _e0->ids[3]; \
+            if (_nt <= 3) { \
+                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; _l1e->ntoks = (uint8_t)_nt; \
+                _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2]; \
+            } \
+            break; \
+        } \
+        size_t _wp = _ws; \
+        int32_t _ts[4] = {-1, -1, -1, -1}; \
+        int _cnt = 0; \
+        while (_wp < _we) { \
+            int32_t _tid; \
+            int _ml = dat_match(text, _we, _wp, &_tid); \
+            if (_ml > 0) { *op++ = _tid; if (_cnt < 4) _ts[_cnt] = _tid; _cnt++; _wp += (size_t)_ml; } \
+            else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; } \
+        } \
+        *_e1 = *_e0; \
+        _e0->key = _key; \
+        if (_cnt >= 1 && _cnt <= 4) { \
+            _e0->ntoks = _cnt; \
+            _e0->ids[0] = _ts[0]; _e0->ids[1] = _ts[1]; _e0->ids[2] = _ts[2]; _e0->ids[3] = _ts[3]; \
+            if (_cnt <= 3) { \
+                _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)_wl; _l1e->ntoks = (uint8_t)_cnt; \
+                _l1e->ids[0] = _ts[0]; _l1e->ids[1] = _ts[1]; _l1e->ids[2] = _ts[2]; \
+            } \
+        } else { \
+            _e0->ntoks = 0; \
+        } \
+    } else if (_wl <= MAX_WORD_LEN) { \
+        uint64_t _key = word_key(text + _ws, _wl); \
+        uint32_t _si = (uint32_t)((_key * 11400714819323198485ULL) >> 48) & L2_SET_MASK; \
+        WCEntry *_e0 = &l2[_si * 2], *_e1 = _e0 + 1; \
+        if (LIKELY(_e0->key == _key && _e0->ntoks > 0)) { \
+            int _nt = _e0->ntoks; \
+            for (int _k = 0; _k < _nt; ++_k) *op++ = _e0->ids[_k]; \
+            break; \
+        } \
+        if (UNLIKELY(_e1->key == _key && _e1->ntoks > 0)) { \
+            WCEntry _tmp = *_e0; *_e0 = *_e1; *_e1 = _tmp; \
+            int _nt = _e0->ntoks; \
+            for (int _k = 0; _k < _nt; ++_k) *op++ = _e0->ids[_k]; \
+            break; \
+        } \
+        size_t _wp = _ws; \
+        int32_t _ts[4] = {-1, -1, -1, -1}; \
+        int _cnt = 0; \
+        while (_wp < _we) { \
+            int32_t _tid; \
+            int _ml = dat_match(text, _we, _wp, &_tid); \
+            if (_ml > 0) { *op++ = _tid; if (_cnt < 4) _ts[_cnt] = _tid; _cnt++; _wp += (size_t)_ml; } \
+            else         { *op++ = unk;  if (_cnt < 4) _ts[_cnt] = unk;  _cnt++; _wp++; } \
+        } \
+        *_e1 = *_e0; \
+        _e0->key = _key; \
+        _e0->ntoks = (_cnt >= 1 && _cnt <= 4) ? _cnt : 0; \
+        _e0->ids[0] = _ts[0]; _e0->ids[1] = _ts[1]; _e0->ids[2] = _ts[2]; _e0->ids[3] = _ts[3]; \
+    } else { \
+        size_t _wp = _ws; \
+        while (_wp < _we) { \
+            int32_t _tid; \
+            int _ml = dat_match(text, _we, _wp, &_tid); \
+            if (_ml > 0) { *op++ = _tid; _wp += (size_t)_ml; } \
+            else         { *op++ = unk;  _wp++; } \
+        } \
+    } \
+} while (0)
 
     while (pos < len) {
         uint8_t c0 = text[pos];
-        int isw = isw_lut[c0];
 
-        if (isw) {
-            /* ── Word span ── */
+        if (space_prefix && LIKELY(c0 == ' ' && pos + 1 < len && isw_lut[text[pos + 1]])) {
             size_t ws = pos;
-            size_t we = find_nonword(text, ws + 1, len);
-            size_t wl = we - ws;
-            pos = we;
-
-            if (__builtin_expect(wl <= MAX_WORD_LEN, 1)) {
-                /* 2-char fast path via pair LUT */
-                if (__builtin_expect(wl == 2, 0)) {
-                    uint16_t pair = ((uint16_t)text[ws] << 8) | (uint8_t)text[ws + 1];
-                    int32_t pt = g_pair_lut[pair];
-                    if (__builtin_expect(pt >= 0, 1)) {
-                        FAST_PUSH(pt);
-                        FUSE_SEPARATOR
-                        continue;
-                    }
-                }
-
-                /* Compute hash — one memcpy for the common ≤7 char case */
-                uint64_t key;
-                if (__builtin_expect(ws + 16 <= len, 1)) {
-                    uint64_t v; memcpy(&v, text + ws, 8);
-                    static const uint64_t M[9] = {0,0xFF,0xFFFF,0xFFFFFF,0xFFFFFFFFULL,
-                        0xFFFFFFFFFFULL,0xFFFFFFFFFFFFULL,0xFFFFFFFFFFFFFFULL,0xFFFFFFFFFFFFFFFFULL};
-                    if (__builtin_expect(wl <= 7, 1)) {
-                        key = (v & M[wl]) | ((uint64_t)wl << 56);
-                    } else if (__builtin_expect(wl <= 15, 1)) {
-                        uint64_t v2; memcpy(&v2, text + ws + 8, 8);
-                        v2 &= M[wl - 8];
-                        uint64_t h = v ^ (v2 * 1099511628211ULL);
-                        h ^= (h >> 33); h *= 0xff51afd7ed558ccdULL; h ^= (h >> 33);
-                        key = (h & 0x00FFFFFFFFFFFFFFULL) | ((uint64_t)wl << 56);
-                    } else {
-                        key = word_key(text + ws, wl);
-                    }
-                } else {
-                    key = word_key(text + ws, wl);
-                }
-
-
-                /* Two-level word cache:
-                 *  L1: 1K-set × 2-way = 64KB, L2-resident (~10 cycles)
-                 *  L2: 64K-set × 2-way = 4MB, L3-resident (~30 cycles)
-                 * One multiply, two set indices from different bit ranges. */
-                uint64_t hv   = key * 11400714819323198485ULL;
-                uint32_t l1si = (uint32_t)(hv >> 36) & L1_SET_MASK;
-                uint32_t si   = (uint32_t)(hv >> 48) & WC_SET_MASK;
-                WCEntry *l1e0 = &l1wc[l1si * 2], *l1e1 = l1e0 + 1;
-                WCEntry *e0   = &wc[si * 2],      *e1   = e0 + 1;
-
-                /* ── L1 HIT (L2-resident ~10 cycles) ── */
-                if (__builtin_expect(l1e0->key == key, 1)) {
-                    if (__builtin_expect(l1e0->ntoks > 0, 1)) {
-                        int nt = l1e0->ntoks;
-                        FAST_PUSH(l1e0->ids[0]);
-                        if (nt >= 2) FAST_PUSH(l1e0->ids[1]);
-                        if (nt >= 3) FAST_PUSH(l1e0->ids[2]);
-                        if (nt == 4) FAST_PUSH(l1e0->ids[3]);
-                        FUSE_SEPARATOR
-                        continue;
-                    }
-                    goto slow_word;
-                }
-                if (__builtin_expect(l1e1->key == key, 0)) {
-                    if (__builtin_expect(l1e1->ntoks > 0, 1)) {
-                        int nt = l1e1->ntoks;
-                        FAST_PUSH(l1e1->ids[0]);
-                        if (nt >= 2) FAST_PUSH(l1e1->ids[1]);
-                        if (nt >= 3) FAST_PUSH(l1e1->ids[2]);
-                        if (nt == 4) FAST_PUSH(l1e1->ids[3]);
-                        WCEntry tmp = *l1e0; *l1e0 = *l1e1; *l1e1 = tmp;
-                        FUSE_SEPARATOR
-                        continue;
-                    }
-                    goto slow_word;
-                }
-
-                /* ── L2 HIT (L3-resident ~30 cycles) ── */
-                if (__builtin_expect(e0->key == key, 1)) {
-                    if (__builtin_expect(e0->ntoks > 0, 1)) {
-                        *l1e1 = *l1e0; *l1e0 = *e0;  /* warm L1 */
-                        int nt = e0->ntoks;
-                        FAST_PUSH(e0->ids[0]);
-                        if (nt >= 2) FAST_PUSH(e0->ids[1]);
-                        if (nt >= 3) FAST_PUSH(e0->ids[2]);
-                        if (nt == 4) FAST_PUSH(e0->ids[3]);
-                        FUSE_SEPARATOR
-                        continue;
-                    }
-                    goto slow_word;
-                }
-                if (__builtin_expect(e1->key == key, 0)) {
-                    if (__builtin_expect(e1->ntoks > 0, 1)) {
-                        WCEntry tmp = *e0; *e0 = *e1; *e1 = tmp;
-                        *l1e1 = *l1e0; *l1e0 = *e0;  /* warm L1 */
-                        int nt = e0->ntoks;
-                        FAST_PUSH(e0->ids[0]);
-                        if (nt >= 2) FAST_PUSH(e0->ids[1]);
-                        if (nt >= 3) FAST_PUSH(e0->ids[2]);
-                        if (nt == 4) FAST_PUSH(e0->ids[3]);
-                        FUSE_SEPARATOR
-                        continue;
-                    }
-                    goto slow_word;
-                }
-
-                /* ── COLD MISS: DAT walk ── */
-slow_word:;
-                {
-                    size_t wp = ws;
-                    int32_t ts[4] = {-1, -1, -1, -1}; int cnt = 0;
-                    while (wp < we) {
-                        int32_t tid; int ml = dat_match(text, we, wp, &tid);
-                        if (ml > 0) {
-                            FAST_PUSH(tid);
-                            if (cnt < 4) ts[cnt] = tid;
-                            cnt++; wp += ml;
-                        } else {
-                            FAST_PUSH(UNK_ID);
-                            if (cnt < 4) ts[cnt] = UNK_ID;
-                            cnt++; wp++;
-                        }
-                    }
-                    /* Insert into L2 (evict way1 → way0) */
-                    *e1 = *e0;
-                    e0->key = key;
-                    if (cnt >= 1 && cnt <= 4) {
-                        e0->ntoks = cnt;
-                        e0->ids[0] = ts[0];
-                        e0->ids[1] = (cnt >= 2) ? ts[1] : -1;
-                        e0->ids[2] = (cnt >= 3) ? ts[2] : -1;
-                        e0->ids[3] = (cnt == 4) ? ts[3] : -1;
-                        /* Also warm L1 with the new entry */
-                        *l1e1 = *l1e0; *l1e0 = *e0;
-                        FUSE_SEPARATOR
-                    } else {
-                        e0->ntoks = 0;
-                        e0->ids[0] = -1; e0->ids[1] = -1;
-                        e0->ids[2] = -1; e0->ids[3] = -1;
-                        /* Don't cache uncacheable (>4 tokens) in L1 */
-                    }
-                }
-            } else {
-                /* Word > MAX_WORD_LEN: raw DAT walk, no caching */
+            size_t we;
+#if HAVE_AVX2 || HAVE_AVX512
+            NEXT_WORD_END(ws + 2, we);
+#else
+            we = find_nonword(text, ws + 2, len);
+#endif
+            if (has_caw && UNLIKELY(we < len && caw[text[we]])) {
                 size_t wp = ws;
                 while (wp < we) {
-                    int32_t tid; int ml = dat_match(text, we, wp, &tid);
-                    if (ml > 0) { FAST_PUSH(tid); wp += ml; }
-                    else        { FAST_PUSH(UNK_ID); wp++; }
+                    int32_t tid;
+                    int ml = dat_match(text, len, wp, &tid);
+                    if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
+                    else        { *op++ = unk; wp++; }
+                }
+                pos = wp;
+                continue;
+            }
+            pos = we;
+            do {
+                WORD_LOOKUP_AND_EMIT(ws, we);
+            } while (0);
+            continue;
+        }
+
+        if (isw_lut[c0]) {
+            size_t ws = pos;
+            size_t we;
+#if HAVE_AVX2 || HAVE_AVX512
+            NEXT_WORD_END(ws + 1, we);
+#else
+            we = find_nonword(text, ws + 1, len);
+#endif
+            if (has_caw && UNLIKELY(we < len && caw[text[we]])) {
+                size_t wp = ws;
+                while (wp < we) {
+                    int32_t tid;
+                    int ml = dat_match(text, len, wp, &tid);
+                    if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
+                    else        { *op++ = unk; wp++; }
+                }
+                pos = wp;
+                continue;
+            }
+            pos = we;
+            do {
+                WORD_LOOKUP_AND_EMIT(ws, we);
+            } while (0);
+
+            if (!space_prefix) {
+                int32_t sep;
+                while (LIKELY(pos < len) && (sep = fsep[text[pos]]) >= 0) {
+                    *op++ = sep;
+                    pos++;
                 }
             }
         } else {
-            /* ── Non-word run ── */
-            if (__builtin_expect(pos + 1 < len, 1)) {
-                uint8_t c1 = text[pos + 1];
-                if (!isw_lut[c1]) {
-                    uint16_t pair = ((uint16_t)c0 << 8) | c1;
-                    int32_t pt = g_pair_lut[pair];
-                    if (__builtin_expect(pt >= 0, 1)) {
-                        FAST_PUSH(pt);
-                        pos += 2;
-                        continue;
-                    }
-                }
-            }
-            int32_t lt0 = blut[c0];
-            pos++;
-            if (__builtin_expect(lt0 >= 0, 1)) {
-                FAST_PUSH(lt0);
-                if (__builtin_expect(pos < len, 1)) {
-                    if (isw_lut[text[pos]]) continue;
-                }
-                while (pos < len) {
-                    uint8_t cx = text[pos];
-                    if (isw_lut[cx]) break;
-                    int32_t ltx = blut[cx];
-                    if (__builtin_expect(ltx >= 0, 1)) { FAST_PUSH(ltx); pos++; }
-                    else {
-                        size_t ne = find_word(text, pos, len);
-                        for (size_t wp=pos; wp<ne; ) {
-                            ltx = blut[(uint8_t)text[wp]];
-                            if (__builtin_expect(ltx>=0,1)) { FAST_PUSH(ltx); wp++; }
-                            else {
-                                int32_t tid; int ml=dat_match(text,ne,wp,&tid);
-                                if (ml>0) { FAST_PUSH(tid); wp+=ml; }
-                                else      { FAST_PUSH(UNK_ID); wp++; }
-                            }
-                        }
-                        pos = ne; break;
-                    }
+            int32_t sep0 = fsep[c0];
+            if (sep0 >= 0) {
+                *op++ = sep0;
+                pos++;
+                int32_t sep;
+                while (LIKELY(pos < len) && (sep = fsep[text[pos]]) >= 0) {
+                    *op++ = sep;
+                    pos++;
                 }
             } else {
-                size_t ne = find_word(text, pos-1, len);
-                for (size_t wp=pos-1; wp<ne; ) {
-                    int32_t lt = blut[(uint8_t)text[wp]];
-                    if (__builtin_expect(lt>=0,1)) { FAST_PUSH(lt); wp++; }
-                    else {
-                        int32_t tid; int ml=dat_match(text,ne,wp,&tid);
-                        if (ml>0) { FAST_PUSH(tid); wp+=ml; }
-                        else      { FAST_PUSH(UNK_ID); wp++; }
+                size_t ne = find_word(text, pos, len);
+                size_t wp = pos;
+                while (wp < ne) {
+                    if (space_prefix && text[wp] == ' ' && wp + 1 == ne && ne < len && isw_lut[text[ne]]) {
+                        break;
+                    }
+                    uint8_t cx = text[wp];
+                    if (!ce[cx]) {
+                        int32_t lt = blut[cx];
+                        *op++ = (lt >= 0) ? lt : unk;
+                        wp++;
+                    } else {
+                        int32_t tid;
+                        int ml = dat_match(text, len, wp, &tid);
+                        if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
+                        else        { *op++ = unk; wp++; }
                     }
                 }
-                pos = ne;
+                pos = wp;
             }
         }
     }
-#undef FUSE_SEPARATOR
-#undef FAST_PUSH
-    out->d = obase;
-    out->cap = ocap;
-    out->n = (size_t)(op - obase);
+
+#undef WORD_LOOKUP_AND_EMIT
+#undef NEXT_WORD_END
+
+    out->n = (size_t)(op - out->d);
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Output Converters
- * ══════════════════════════════════════════════════════════════ */
-static PyObject *tb_to_numpy(const TBuf *b) {
-    npy_intp dims[1]={(npy_intp)b->n};
-    PyObject *a=PyArray_SimpleNew(1,dims,NPY_INT32);
-    if (!a) return NULL;
-    if (b->n) memcpy(PyArray_DATA((PyArrayObject*)a),b->d,b->n*4);
-    return a;
+static void tokenize_one(const uint8_t * restrict text, size_t len,
+                         TBuf * restrict out, WorkerCache * restrict wcache) {
+    if (g_has_space_prefix) {
+        if (UNLIKELY(g_has_caw)) tokenize_core(text, len, out, wcache, 1, 1);
+        else                     tokenize_core(text, len, out, wcache, 1, 0);
+    } else {
+        if (UNLIKELY(g_has_caw)) tokenize_core(text, len, out, wcache, 0, 1);
+        else                     tokenize_core(text, len, out, wcache, 0, 0);
+    }
 }
+
+/* ── Output Converters ──────────────────────────────────────── */
 static PyObject *tb_to_pylist(const TBuf *b) {
-    Py_ssize_t n=(Py_ssize_t)b->n;
-    PyObject *lst=PyList_New(n); if (!lst) return NULL;
-    const int32_t *ids=b->d; uint32_t csz=g_intcache_sz;
-    PyObject **ic=g_intcache;
-    for (Py_ssize_t i=0;i<n;++i) {
-        int32_t id=ids[i]; PyObject *v;
-        if (__builtin_expect((uint32_t)id<csz,1)) { v=ic[id]; Py_INCREF(v); }
-        else { v=PyLong_FromLong((long)id); if (!v) { Py_DECREF(lst); return NULL; } }
-        PyList_SET_ITEM(lst,i,v);
+    Py_ssize_t n = (Py_ssize_t)b->n;
+    PyObject *lst = PyList_New(n);
+    if (!lst) return NULL;
+    const int32_t *ids = b->d;
+    uint32_t csz = g_intcache_sz;
+    PyObject **ic = g_intcache;
+    Py_ssize_t i = 0;
+
+    for (; i + 4 <= n; i += 4) {
+        int32_t id0 = ids[i], id1 = ids[i + 1], id2 = ids[i + 2], id3 = ids[i + 3];
+        if (LIKELY((uint32_t)id0 < csz && (uint32_t)id1 < csz &&
+                   (uint32_t)id2 < csz && (uint32_t)id3 < csz)) {
+            PyObject *v0 = ic[id0], *v1 = ic[id1], *v2 = ic[id2], *v3 = ic[id3];
+            Py_INCREF(v0); Py_INCREF(v1); Py_INCREF(v2); Py_INCREF(v3);
+            PyList_SET_ITEM(lst, i,     v0);
+            PyList_SET_ITEM(lst, i + 1, v1);
+            PyList_SET_ITEM(lst, i + 2, v2);
+            PyList_SET_ITEM(lst, i + 3, v3);
+        } else {
+            for (int k = 0; k < 4; ++k) {
+                int32_t id = ids[i + k];
+                PyObject *v = ((uint32_t)id < csz) ? (Py_INCREF(ic[id]), ic[id])
+                                                   : PyLong_FromLong((long)id);
+                if (!v) { Py_DECREF(lst); return NULL; }
+                PyList_SET_ITEM(lst, i + k, v);
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        int32_t id = ids[i];
+        PyObject *v;
+        if (LIKELY((uint32_t)id < csz)) { v = ic[id]; Py_INCREF(v); }
+        else { v = PyLong_FromLong((long)id); if (!v) { Py_DECREF(lst); return NULL; } }
+        PyList_SET_ITEM(lst, i, v);
     }
     return lst;
 }
 
-static size_t split_at_ws(const uint8_t *t, size_t target, size_t len) {
+/* ── Persistent Worker Pool ─────────────────────────────────── */
+typedef enum {
+    JOB_NONE = 0,
+    JOB_SPLIT_TOK,
+    JOB_PARALLEL_COPY,
+    JOB_BATCH_TOK,
+    JOB_SHUTDOWN
+} JobKind;
+
+typedef struct {
+    _Alignas(64) const uint8_t *text;
+    size_t         len;
+    size_t         out_offset;
+    int32_t       *copy_dst;
+    int            kind;
+    atomic_uint    req_gen;
+    atomic_uint    done_gen;
+    atomic_int     sleeping;
+    sem_t          sem_wake;
+} WorkerTask;
+
+static int            g_num_workers = 0;
+static pthread_t      g_worker_tids[MAX_WORKERS];
+static WorkerTask     g_tasks[MAX_WORKERS + 1];
+
+static const char   **g_batch_txts = NULL;
+static Py_ssize_t    *g_batch_lens = NULL;
+static TBuf          *g_batch_bufs = NULL;
+static Py_ssize_t     g_batch_n    = 0;
+static atomic_size_t  g_batch_cur  = 0;
+
+static int            g_pool_started = 0;
+
+static void _exec_worker_job(int wid, int kind) {
+    WorkerCache *wc = _get_worker_cache(wid);
+    if (kind == JOB_SPLIT_TOK) {
+        WorkerTask *t = &g_tasks[wid];
+        if (t->len > 0 && wc) {
+            wc->out.n = 0;
+            if (tb_ensure(&wc->out, t->len + 8) == 0) {
+                tokenize_one(t->text, t->len, &wc->out, wc);
+            }
+        } else if (wc) {
+            wc->out.n = 0;
+        }
+    } else if (kind == JOB_PARALLEL_COPY) {
+        WorkerTask *t = &g_tasks[wid];
+        if (wc && wc->out.n > 0 && t->copy_dst) {
+            memcpy(t->copy_dst + t->out_offset, wc->out.d, wc->out.n * sizeof(int32_t));
+        }
+    } else if (kind == JOB_BATCH_TOK) {
+        for (;;) {
+            size_t idx = atomic_fetch_add_explicit(&g_batch_cur, 1, memory_order_relaxed);
+            if (idx >= (size_t)g_batch_n) break;
+            size_t blen = (size_t)g_batch_lens[idx];
+            TBuf *b = &g_batch_bufs[idx];
+            b->n = 0;
+            if (blen > 0 && wc) {
+                b->d = (int32_t *)malloc((blen + 8) * sizeof(int32_t));
+                b->cap = b->d ? (blen + 8) : 0;
+                if (b->d) tokenize_one((const uint8_t *)g_batch_txts[idx], blen, b, wc);
+            }
+        }
+    }
+}
+
+static void *_pool_thread_fn(void *arg) {
+    int wid = (int)(intptr_t)arg;
+    WorkerTask *t = &g_tasks[wid];
+    (void)_get_worker_cache(wid);
+    uint32_t seen_gen = 0;
+
+    for (;;) {
+        uint32_t target = seen_gen + 1;
+        for (int s = 0; s < SPIN_ITERS; ++s) {
+            if (atomic_load_explicit(&t->req_gen, memory_order_acquire) >= target) goto have_job;
+#if HAVE_X86
+            _mm_pause();
+#endif
+        }
+
+        atomic_store_explicit(&t->sleeping, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&t->req_gen, memory_order_seq_cst) >= target) {
+            atomic_store_explicit(&t->sleeping, 0, memory_order_relaxed);
+            goto have_job;
+        }
+        while (atomic_load_explicit(&t->req_gen, memory_order_acquire) < target) {
+            sem_wait(&t->sem_wake);
+        }
+        atomic_store_explicit(&t->sleeping, 0, memory_order_relaxed);
+
+have_job:
+        seen_gen = target;
+        int kind = t->kind;
+        if (kind == JOB_SHUTDOWN) return NULL;
+        _exec_worker_job(wid, kind);
+        atomic_store_explicit(&t->done_gen, seen_gen, memory_order_release);
+    }
+}
+
+static void _stop_pool(void) {
+    if (!g_pool_started) return;
+    for (int i = 1; i <= g_num_workers; ++i) {
+        WorkerTask *t = &g_tasks[i];
+        uint32_t next_gen = atomic_load_explicit(&t->req_gen, memory_order_relaxed) + 1;
+        t->kind = JOB_SHUTDOWN;
+        atomic_store_explicit(&t->req_gen, next_gen, memory_order_seq_cst);
+        sem_post(&t->sem_wake);
+    }
+    for (int i = 0; i < g_num_workers; ++i) {
+        pthread_join(g_worker_tids[i], NULL);
+        sem_destroy(&g_tasks[i + 1].sem_wake);
+    }
+    g_pool_started = 0;
+    g_num_workers = 0;
+    for (int i = 0; i <= MAX_WORKERS; ++i) {
+        if (g_wcache[i]) {
+            tb_free(&g_wcache[i]->out);
+            free(g_wcache[i]->l2);
+            free(g_wcache[i]);
+            g_wcache[i] = NULL;
+        }
+    }
+}
+
+static int _detect_available_cpus(void) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int c = CPU_COUNT(&set);
+        if (c >= 1) return c;
+    }
+    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    return (nprocs > 1) ? (int)nprocs : 1;
+}
+
+static void _start_pool(void) {
+    if (g_pool_started) return;
+
+    int avail = _detect_available_cpus();
+    int target = (avail > 1) ? (avail - 1) : 0;
+    const char *env_t = getenv("CRAYON_THREADS");
+    if (env_t && env_t[0]) {
+        int req = atoi(env_t);
+        if (req >= 1) target = req - 1;
+    }
+    if (target > MAX_WORKERS) target = MAX_WORKERS;
+    if (target < 0) target = 0;
+
+    (void)_get_worker_cache(0);
+    g_num_workers = 0;
+    for (int i = 1; i <= target; ++i) {
+        WorkerTask *t = &g_tasks[i];
+        atomic_init(&t->req_gen, 0);
+        atomic_init(&t->done_gen, 0);
+        atomic_init(&t->sleeping, 0);
+        sem_init(&t->sem_wake, 0, 0);
+        if (pthread_create(&g_worker_tids[g_num_workers], NULL, _pool_thread_fn, (void *)(intptr_t)i) != 0) {
+            sem_destroy(&t->sem_wake);
+            break;
+        }
+        g_num_workers++;
+    }
+    g_pool_started = 1;
+    Py_AtExit(_stop_pool);
+}
+
+static void _dispatch_pool(int kind, int n_workers) {
+    for (int i = 1; i <= n_workers; ++i) {
+        WorkerTask *t = &g_tasks[i];
+        uint32_t next_gen = atomic_load_explicit(&t->req_gen, memory_order_relaxed) + 1;
+        t->kind = kind;
+        atomic_store_explicit(&t->req_gen, next_gen, memory_order_seq_cst);
+        if (atomic_load_explicit(&t->sleeping, memory_order_seq_cst)) {
+            sem_post(&t->sem_wake);
+        }
+    }
+
+    _exec_worker_job(0, kind);
+
+    for (int i = 1; i <= n_workers; ++i) {
+        uint32_t want = atomic_load_explicit(&g_tasks[i].req_gen, memory_order_relaxed);
+        while (atomic_load_explicit(&g_tasks[i].done_gen, memory_order_acquire) != want) {
+#if HAVE_X86
+            _mm_pause();
+#endif
+        }
+    }
+}
+
+static size_t split_at_ws_safe(const uint8_t *t, size_t target, size_t len) {
     if (target >= len) return len;
     size_t p = target;
-    size_t lo = (target > 64) ? target - 64 : 0;
-    while (p > lo) {
-        if (t[p]==' ' || t[p]=='\n' || t[p]=='\t' || t[p]=='\r') return p+1;
-        p--;
+    size_t lo = (target > 128) ? target - 128 : 1;
+    if (g_has_space_prefix) {
+        while (p > lo) {
+            if (t[p] == ' ' && t[p - 1] != ' ') return p;
+            if (t[p - 1] == '\n' || t[p - 1] == '\t' || t[p - 1] == '\r') return p;
+            p--;
+        }
+    } else {
+        while (p > lo) {
+            if (t[p] == ' ' || t[p] == '\n' || t[p] == '\t' || t[p] == '\r') return p + 1;
+            p--;
+        }
     }
     return target;
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Persistent Worker Thread  (v5.7.15 — replaces OMP fork/join)
- *  ──────────────────────────────────────────────────────────────
- *  OMP barrier wakeup = ~170µs measured overhead on Colab Xeon.
- *  A persistent pthread with semaphore = ~2-5µs wakeup latency.
- *  This makes 2-thread splitting beneficial at ≥8KB instead of
- *  ≥340KB (old break-even with OMP overhead).
- * ══════════════════════════════════════════════════════════════ */
+static int tokenize_parallel(const uint8_t *text, size_t len, int *out_threads, size_t *out_total) {
+    int max_t = g_num_workers + 1;
+    size_t thresh = (max_t <= 2) ? (256 * 1024) : (32 * 1024);
+    int n_threads = (len >= thresh) ? (int)(len / MIN_CHUNK_BYTES) : 1;
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > max_t) n_threads = max_t;
 
-#define WORKER_SPLIT_THRESHOLD  (16 * 1024)   /* 16KB: worker helps here (semaphore overhead < HT speedup benefit) */
-
-typedef struct {
-    sem_t       sem_work;   /* main → worker: work ready */
-    sem_t       sem_done;   /* worker → main: work done  */
-    const uint8_t *text;
-    size_t         len;
-    WCEntry       *wc;
-    TBuf           out;
-    volatile int   alive;
-} SplitWorker;
-
-static SplitWorker *g_worker = NULL;
-static pthread_t    g_worker_tid;
-
-static void *worker_thread_fn(void *arg) {
-    SplitWorker *w = (SplitWorker *)arg;
-    while (1) {
-        /* 200K iterations: ~12ms on Intel 2.2GHz. Keeps worker warm for all
-         * benchmark inter-call times without triggering GCP hypervisor throttling
-         * (5M iterations caused scheduler interference on virtualized Intel). */
-        for (int i = 0; i < 200000; i++) {
-            if (sem_trywait(&w->sem_work) == 0) goto got_work;
-            _mm_pause();
-        }
-        /* Spin exhausted: block until work arrives (yields CPU entirely) */
-        sem_wait(&w->sem_work);
-        got_work:
-        if (!w->alive) return NULL;
-        w->out.n = 0;
-        tokenize_one(w->text, w->len, &w->out, w->wc);
-        sem_post(&w->sem_done);
-    }
-}
-
-static void _start_worker(void) {
-    if (g_worker) return;  /* already started */
-    g_worker = (SplitWorker *)calloc(1, sizeof(SplitWorker));
-    if (!g_worker) return;
-    sem_init(&g_worker->sem_work, 0, 0);
-    sem_init(&g_worker->sem_done, 0, 0);
-    tb_init(&g_worker->out, 65536);
-    g_worker->alive = 1;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-    if (pthread_create(&g_worker_tid, &attr, worker_thread_fn, g_worker) != 0) {
-        /* Thread creation failed — free and set NULL (fall back to serial) */
-        free(g_worker->out.d);
-        sem_destroy(&g_worker->sem_work);
-        sem_destroy(&g_worker->sem_done);
-        free(g_worker);
-        g_worker = NULL;
-    }
-    pthread_attr_destroy(&attr);
-}
-
-static void _stop_worker(void) {
-    if (!g_worker) return;
-    g_worker->alive = 0;
-    sem_post(&g_worker->sem_work);   /* wake thread so it can exit */
-    pthread_join(g_worker_tid, NULL);
-    sem_destroy(&g_worker->sem_work);
-    sem_destroy(&g_worker->sem_done);
-    free(g_worker->out.d);
-    free(g_worker);
-    g_worker = NULL;
-}
-
-static void tokenize_dispatch(const char *text, size_t len, TBuf *result) {
-    _ensure_par_caches();
-    WCEntry *wc0 = g_par_wc[0] ? g_par_wc[0] : _get_tl_wc();
-    if (!wc0) {
-        static WCEntry *fb = NULL;
-        if (!fb) fb = (WCEntry*)calloc(WC_TOTAL, sizeof(WCEntry));
-        wc0 = fb;
+    if (n_threads == 1) {
+        WorkerCache *wc0 = _get_worker_cache(0);
+        if (!wc0) return -1;
+        wc0->out.n = 0;
+        if (tb_ensure(&wc0->out, len + 8) != 0) return -1;
+        tokenize_one(text, len, &wc0->out, wc0);
+        *out_threads = 1;
+        *out_total = wc0->out.n;
+        return 0;
     }
 
-    if (g_worker && len >= WORKER_SPLIT_THRESHOLD) {
-        /* ── 2-thread split via persistent worker ── */
-        WCEntry *wc1 = g_par_wc[1] ? g_par_wc[1] : wc0;
-
-        /* Find clean midpoint at whitespace boundary */
-        size_t mid = split_at_ws((const uint8_t*)text, len / 2, len);
-
-        /* Ensure worker output buffer is large enough */
-        size_t need = (len - mid) / 2 + 256;
-        if (g_worker->out.cap < need) {
-            g_worker->out.cap = need;
-            g_worker->out.d = (int32_t *)realloc(g_worker->out.d,
-                                                   need * sizeof(int32_t));
-        }
-
-        /* Post work to worker (second half) */
-        g_worker->text = (const uint8_t*)text + mid;
-        g_worker->len  = len - mid;
-        g_worker->wc   = wc1;
-        sem_post(&g_worker->sem_work);
-
-        /* Main thread: process first half (runs in parallel with worker) */
-        tokenize_one((const uint8_t*)text, mid, result, wc0);
-
-        /* Wait for worker — spin first (avoids futex when split is even) */
-#ifdef __x86_64__
-        {
-            int ds = 0;
-            while (sem_trywait(&g_worker->sem_done) != 0) {
-                _mm_pause();
-                if (++ds > 100000) { sem_wait(&g_worker->sem_done); break; }
-            }
-        }
-#else
-        sem_wait(&g_worker->sem_done);
-#endif
-
-
-        /* Merge worker output into result */
-        size_t wn = g_worker->out.n;
-        if (wn > 0) {
-            if (result->cap < result->n + wn) {
-                result->cap = result->n + wn;
-                result->d   = (int32_t *)realloc(result->d,
-                                                   result->cap * sizeof(int32_t));
-            }
-            memcpy(result->d + result->n, g_worker->out.d, wn * sizeof(int32_t));
-            result->n += wn;
-        }
-        return;
+    size_t prev = 0;
+    int actual = 0;
+    for (int i = 0; i < n_threads; ++i) {
+        size_t end = (i == n_threads - 1)
+                         ? len
+                         : split_at_ws_safe(text, ((size_t)(i + 1) * len) / (size_t)n_threads, len);
+        if (end < prev) end = prev;
+        g_tasks[i].text = text + prev;
+        g_tasks[i].len = end - prev;
+        prev = end;
+        actual = i + 1;
+        if (prev >= len) break;
     }
 
-    /* Serial fallback */
-    tokenize_one((const uint8_t*)text, len, result, wc0);
+    _dispatch_pool(JOB_SPLIT_TOK, actual - 1);
+
+    size_t total = 0;
+    for (int i = 0; i < actual; ++i) {
+        WorkerCache *wc = _get_worker_cache(i);
+        g_tasks[i].out_offset = total;
+        total += wc ? wc->out.n : 0;
+    }
+    *out_threads = actual;
+    *out_total = total;
+    return 0;
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Python API: load_dat(buffer)
- * ══════════════════════════════════════════════════════════════ */
+/* ── Python API: load_dat ───────────────────────────────────── */
 static PyObject *py_load_dat(PyObject *self, PyObject *args) {
-    PyObject *buf_obj;
-    if (!PyArg_ParseTuple(args,"O",&buf_obj)) return NULL;
-    if (g_pybuf_held) { PyBuffer_Release(&g_pybuf); g_pybuf_held=0; }
-    Py_XDECREF(g_buf_owner); g_buf_owner=NULL;
-    if (PyObject_GetBuffer(buf_obj,&g_pybuf,PyBUF_SIMPLE)!=0) {
-        PyErr_SetString(PyExc_TypeError,"Expected buffer"); return NULL;
-    }
-    g_pybuf_held=1; Py_INCREF(buf_obj); g_buf_owner=buf_obj;
-    const char *raw=(const char*)g_pybuf.buf; Py_ssize_t bl=g_pybuf.len;
-    if (bl<12||memcmp(raw,"CRAY",4)!=0) {
-        PyErr_SetString(PyExc_ValueError,"Invalid DAT magic"); return NULL;
-    }
-    uint32_t sz=*(const uint32_t*)(raw+8);
-    if ((size_t)bl<12+(size_t)sz*12) {
-        PyErr_SetString(PyExc_ValueError,"DAT too small"); return NULL;
-    }
-    const char *arr=raw+12; size_t ab=(size_t)sz*4;
-    g_base   =(const int32_t*)(arr);
-    g_check  =(const int32_t*)(arr+ab);
-    g_values =(const int32_t*)(arr+2*ab);
-    g_size   =sz;
-    _build_byte_lut();
-    _build_pair_lut();
-    _build_isword();
-    _clear_par_caches();
+    PyObject *buf_obj = NULL;
+    int unk_id = 1;
+    if (!PyArg_ParseTuple(args, "O|i", &buf_obj, &unk_id)) return NULL;
 
-    int32_t maxv=0;
-    for (uint32_t i=0;i<sz;++i) if (g_values[i]>maxv) maxv=g_values[i];
-    if (_build_intcache((uint32_t)(maxv+2))!=0) { PyErr_NoMemory(); return NULL; }
-    /* Start/restart persistent worker thread now that caches are ready */
-    _stop_worker();   /* stop old worker if any (e.g., on reload) */
-    _ensure_par_caches();
-    g_wc_gen++;       /* invalidate per-thread L1 caches */
-    _start_worker();
+    if (g_pybuf_held) { PyBuffer_Release(&g_pybuf); g_pybuf_held = 0; }
+    Py_XDECREF(g_buf_owner);
+    g_buf_owner = NULL;
+
+    if (PyObject_GetBuffer(buf_obj, &g_pybuf, PyBUF_SIMPLE) != 0) {
+        PyErr_SetString(PyExc_TypeError, "Expected buffer");
+        return NULL;
+    }
+    g_pybuf_held = 1;
+    Py_INCREF(buf_obj);
+    g_buf_owner = buf_obj;
+
+    const char *raw = (const char *)g_pybuf.buf;
+    Py_ssize_t bl = g_pybuf.len;
+    if (bl < 12 || memcmp(raw, "CRAY", 4) != 0) {
+        PyErr_SetString(PyExc_ValueError, "Invalid DAT magic");
+        return NULL;
+    }
+    uint32_t sz = *(const uint32_t *)(raw + 8);
+    if ((size_t)bl < 12 + (size_t)sz * 12) {
+        PyErr_SetString(PyExc_ValueError, "DAT too small");
+        return NULL;
+    }
+
+    const char *arr = raw + 12;
+    size_t ab = (size_t)sz * 4;
+    g_base   = (const int32_t *)(arr);
+    g_check  = (const int32_t *)(arr + ab);
+    g_values = (const int32_t *)(arr + 2 * ab);
+    g_size   = sz;
+    g_unk_id = unk_id;
+
+    _build_isword();
+    _build_luts();
+
+    int32_t maxv = 0;
+    for (uint32_t i = 0; i < sz; ++i) {
+        if (g_values[i] > maxv) maxv = g_values[i];
+    }
+    if (_build_intcache((uint32_t)(maxv + 2)) != 0) return PyErr_NoMemory();
+
+    atomic_fetch_add_explicit(&g_wc_gen, 1, memory_order_acq_rel);
+    _start_pool();
     return PyLong_FromUnsignedLong(sz);
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Python API
- * ══════════════════════════════════════════════════════════════ */
-static PyObject *py_tokenize(PyObject *self, PyObject *args) {
-    const char *text; Py_ssize_t len;
-    if (!PyArg_ParseTuple(args,"s#",&text,&len)) return NULL;
-    if (!g_size) { PyErr_SetString(PyExc_RuntimeError,"call load_dat() first"); return NULL; }
-    TBuf r; tb_init(&r,(size_t)(len/3+64));
-    tokenize_dispatch(text,(size_t)len,&r);
-    PyObject *res=tb_to_numpy(&r); tb_free(&r); return res;
-}
-
-static PyObject *py_tokenize_to_list(PyObject *self, PyObject *args) {
-    const char *text; Py_ssize_t len;
-    if (!PyArg_ParseTuple(args,"s#",&text,&len)) return NULL;
-    if (!g_size) { PyErr_SetString(PyExc_RuntimeError,"call load_dat() first"); return NULL; }
-    TBuf r; tb_init(&r,(size_t)(len/3+64));
-    tokenize_dispatch(text,(size_t)len,&r);
-    PyObject *res=tb_to_pylist(&r); tb_free(&r); return res;
-}
-
-static PyObject *py_tokenize_batch(PyObject *self, PyObject *args) {
-    PyObject *sl;
-    if (!PyArg_ParseTuple(args,"O!",&PyList_Type,&sl)) return NULL;
-    if (!g_size) { PyErr_SetString(PyExc_RuntimeError,"call load_dat() first"); return NULL; }
-    Py_ssize_t n=PyList_GET_SIZE(sl);
-    if (!n) return PyList_New(0);
-    const char **txts=(const char**)malloc((size_t)n*sizeof(char*));
-    Py_ssize_t  *lens=(Py_ssize_t* )malloc((size_t)n*sizeof(Py_ssize_t));
-    if (!txts||!lens) { free(txts);free(lens); return PyErr_NoMemory(); }
-    for (Py_ssize_t i=0;i<n;++i) {
-        PyObject *it=PyList_GET_ITEM(sl,i);
-        if (!PyUnicode_Check(it)) { free(txts);free(lens);
-            PyErr_Format(PyExc_TypeError,"Item %zd not str",i); return NULL; }
-        txts[i]=PyUnicode_AsUTF8AndSize(it,&lens[i]);
-        if (!txts[i]) { free(txts);free(lens); return NULL; }
+/* ── Python API: tokenize (METH_O for minimal call overhead) ── */
+static PyObject *py_tokenize(PyObject *self, PyObject *arg) {
+    if (UNLIKELY(!PyUnicode_Check(arg))) {
+        PyErr_SetString(PyExc_TypeError, "Expected str");
+        return NULL;
     }
-    TBuf *bufs=(TBuf*)calloc((size_t)n,sizeof(TBuf));
-    if (!bufs) { free(txts);free(lens); return PyErr_NoMemory(); }
-    _ensure_par_caches();
+    if (UNLIKELY(!g_size)) {
+        PyErr_SetString(PyExc_RuntimeError, "call load_dat() first");
+        return NULL;
+    }
+    Py_ssize_t len = 0;
+    const char *text = PyUnicode_AsUTF8AndSize(arg, &len);
+    if (UNLIKELY(!text)) return NULL;
+
+    int n_threads = 1;
+    size_t total_n = 0;
+    int rc = 0;
+
     Py_BEGIN_ALLOW_THREADS
-#ifdef _OPENMP
-    #pragma omp parallel
-    {
-        int tid=omp_get_thread_num();
-        if (tid >= MAX_PAR_THREADS) tid = 0;
-        WCEntry *wc = g_par_wc[tid] ? g_par_wc[tid] : g_par_wc[0];
-        #pragma omp for schedule(dynamic,1)
-        for (Py_ssize_t i=0;i<n;++i) {
-            tb_init(&bufs[i],(size_t)(lens[i]/3+64));
-            tokenize_one((const uint8_t*)txts[i],(size_t)lens[i],&bufs[i],wc);
-        }
-    }
-#else
-    {
-        WCEntry *wc = _get_tl_wc();
-        for (Py_ssize_t i=0;i<n;++i) {
-            tb_init(&bufs[i],(size_t)(lens[i]/3+64));
-            tokenize_one((const uint8_t*)txts[i],(size_t)lens[i],&bufs[i],wc);
-        }
-    }
-#endif
+    rc = tokenize_parallel((const uint8_t *)text, (size_t)len, &n_threads, &total_n);
     Py_END_ALLOW_THREADS
-    PyObject *res=PyList_New(n);
-    if (!res) { for (Py_ssize_t i=0;i<n;++i) tb_free(&bufs[i]); free(bufs);free(txts);free(lens); return NULL; }
-    for (Py_ssize_t i=0;i<n;++i) {
-        PyObject *sub=tb_to_numpy(&bufs[i]); tb_free(&bufs[i]);
-        if (!sub) { Py_DECREF(res);
-            for (Py_ssize_t j=i+1;j<n;++j) tb_free(&bufs[j]);
-            free(bufs);free(txts);free(lens); return NULL; }
-        PyList_SET_ITEM(res,i,sub);
+
+    if (rc != 0) return PyErr_NoMemory();
+
+    npy_intp dims[1] = {(npy_intp)total_n};
+    PyObject *arr = PyArray_SimpleNew(1, dims, NPY_INT32);
+    if (!arr) return NULL;
+    if (total_n == 0) return arr;
+
+    int32_t *dst = (int32_t *)PyArray_DATA((PyArrayObject *)arr);
+    if (n_threads == 1) {
+        memcpy(dst, _get_worker_cache(0)->out.d, total_n * sizeof(int32_t));
+    } else if (total_n < 65536) {
+        for (int i = 0; i < n_threads; ++i) {
+            WorkerCache *wc = _get_worker_cache(i);
+            if (wc && wc->out.n > 0) {
+                memcpy(dst + g_tasks[i].out_offset, wc->out.d, wc->out.n * sizeof(int32_t));
+            }
+        }
+    } else {
+        Py_BEGIN_ALLOW_THREADS
+        for (int i = 0; i < n_threads; ++i) g_tasks[i].copy_dst = dst;
+        _dispatch_pool(JOB_PARALLEL_COPY, n_threads - 1);
+        Py_END_ALLOW_THREADS
     }
-    free(bufs);free(txts);free(lens); return res;
+    return arr;
 }
 
-static PyObject *py_tokenize_batch_to_list(PyObject *self, PyObject *args) {
-    PyObject *sl;
-    if (!PyArg_ParseTuple(args,"O!",&PyList_Type,&sl)) return NULL;
-    if (!g_size) { PyErr_SetString(PyExc_RuntimeError,"call load_dat() first"); return NULL; }
-    Py_ssize_t n=PyList_GET_SIZE(sl);
-    if (!n) return PyList_New(0);
-    const char **txts=(const char**)malloc((size_t)n*sizeof(char*));
-    Py_ssize_t  *lens=(Py_ssize_t* )malloc((size_t)n*sizeof(Py_ssize_t));
-    if (!txts||!lens) { free(txts);free(lens); return PyErr_NoMemory(); }
-    for (Py_ssize_t i=0;i<n;++i) {
-        PyObject *it=PyList_GET_ITEM(sl,i);
-        if (!PyUnicode_Check(it)) { free(txts);free(lens);
-            PyErr_Format(PyExc_TypeError,"Item %zd not str",i); return NULL; }
-        txts[i]=PyUnicode_AsUTF8AndSize(it,&lens[i]);
-        if (!txts[i]) { free(txts);free(lens); return NULL; }
+static PyObject *py_tokenize_to_list(PyObject *self, PyObject *arg) {
+    if (UNLIKELY(!PyUnicode_Check(arg))) {
+        PyErr_SetString(PyExc_TypeError, "Expected str");
+        return NULL;
     }
-    TBuf *bufs=(TBuf*)calloc((size_t)n,sizeof(TBuf));
-    if (!bufs) { free(txts);free(lens); return PyErr_NoMemory(); }
+    if (UNLIKELY(!g_size)) {
+        PyErr_SetString(PyExc_RuntimeError, "call load_dat() first");
+        return NULL;
+    }
+    Py_ssize_t len = 0;
+    const char *text = PyUnicode_AsUTF8AndSize(arg, &len);
+    if (UNLIKELY(!text)) return NULL;
+
+    int n_threads = 1;
+    size_t total_n = 0;
+    int rc = 0;
+
     Py_BEGIN_ALLOW_THREADS
-    {
-        WCEntry *wc = _get_tl_wc();
-        for (Py_ssize_t i=0;i<n;++i) {
-            tb_init(&bufs[i],(size_t)(lens[i]/3+64));
-            tokenize_one((const uint8_t*)txts[i],(size_t)lens[i],&bufs[i],wc);
+    rc = tokenize_parallel((const uint8_t *)text, (size_t)len, &n_threads, &total_n);
+    Py_END_ALLOW_THREADS
+
+    if (rc != 0) return PyErr_NoMemory();
+    if (n_threads == 1) return tb_to_pylist(&_get_worker_cache(0)->out);
+
+    PyObject *lst = PyList_New((Py_ssize_t)total_n);
+    if (!lst) return NULL;
+    uint32_t csz = g_intcache_sz;
+    PyObject **ic = g_intcache;
+    Py_ssize_t out_i = 0;
+    for (int t = 0; t < n_threads; ++t) {
+        WorkerCache *wc = _get_worker_cache(t);
+        const int32_t *ids = wc->out.d;
+        Py_ssize_t cn = (Py_ssize_t)wc->out.n;
+        for (Py_ssize_t k = 0; k < cn; ++k) {
+            int32_t id = ids[k];
+            PyObject *v;
+            if (LIKELY((uint32_t)id < csz)) { v = ic[id]; Py_INCREF(v); }
+            else { v = PyLong_FromLong((long)id); if (!v) { Py_DECREF(lst); return NULL; } }
+            PyList_SET_ITEM(lst, out_i++, v);
+        }
+    }
+    return lst;
+}
+
+static PyObject *py_tokenize_batch_impl(PyObject *sl, int as_list) {
+    if (!g_size) { PyErr_SetString(PyExc_RuntimeError, "call load_dat() first"); return NULL; }
+    Py_ssize_t n = PyList_GET_SIZE(sl);
+    if (!n) return PyList_New(0);
+
+    const char **txts = (const char **)malloc((size_t)n * sizeof(char *));
+    Py_ssize_t  *lens = (Py_ssize_t *)malloc((size_t)n * sizeof(Py_ssize_t));
+    if (!txts || !lens) { free(txts); free(lens); return PyErr_NoMemory(); }
+
+    size_t total_bytes = 0;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject *it = PyList_GET_ITEM(sl, i);
+        if (!PyUnicode_Check(it)) {
+            free(txts); free(lens);
+            PyErr_Format(PyExc_TypeError, "Item %zd not str", i);
+            return NULL;
+        }
+        txts[i] = PyUnicode_AsUTF8AndSize(it, &lens[i]);
+        if (!txts[i]) { free(txts); free(lens); return NULL; }
+        total_bytes += (size_t)lens[i];
+    }
+
+    TBuf *bufs = (TBuf *)calloc((size_t)n, sizeof(TBuf));
+    if (!bufs) { free(txts); free(lens); return PyErr_NoMemory(); }
+
+    Py_BEGIN_ALLOW_THREADS
+    if (g_num_workers > 0 && n > 1 && total_bytes >= 128 * 1024) {
+        int nw = (n - 1 < g_num_workers) ? (int)(n - 1) : g_num_workers;
+        g_batch_txts = txts;
+        g_batch_lens = lens;
+        g_batch_bufs = bufs;
+        g_batch_n = n;
+        atomic_store_explicit(&g_batch_cur, 0, memory_order_release);
+        _dispatch_pool(JOB_BATCH_TOK, nw);
+    } else {
+        WorkerCache *wc0 = _get_worker_cache(0);
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            size_t blen = (size_t)lens[i];
+            if (blen > 0 && wc0) {
+                bufs[i].d = (int32_t *)malloc((blen + 8) * sizeof(int32_t));
+                bufs[i].cap = bufs[i].d ? (blen + 8) : 0;
+                if (bufs[i].d) tokenize_one((const uint8_t *)txts[i], blen, &bufs[i], wc0);
+            }
         }
     }
     Py_END_ALLOW_THREADS
-    PyObject *res=PyList_New(n);
-    if (!res) { for (Py_ssize_t i=0;i<n;++i) tb_free(&bufs[i]); free(bufs);free(txts);free(lens); return NULL; }
-    for (Py_ssize_t i=0;i<n;++i) {
-        PyObject *sub=tb_to_pylist(&bufs[i]); tb_free(&bufs[i]);
-        if (!sub) { Py_DECREF(res);
-            for (Py_ssize_t j=i+1;j<n;++j) tb_free(&bufs[j]);
-            free(bufs);free(txts);free(lens); return NULL; }
-        PyList_SET_ITEM(res,i,sub);
+
+    PyObject *res = PyList_New(n);
+    if (!res) {
+        for (Py_ssize_t i = 0; i < n; ++i) tb_free(&bufs[i]);
+        free(bufs); free(txts); free(lens);
+        return NULL;
     }
-    free(bufs);free(txts);free(lens); return res;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject *sub;
+        if (as_list) {
+            sub = tb_to_pylist(&bufs[i]);
+        } else {
+            npy_intp dims[1] = {(npy_intp)bufs[i].n};
+            sub = PyArray_SimpleNew(1, dims, NPY_INT32);
+            if (sub && bufs[i].n) {
+                memcpy(PyArray_DATA((PyArrayObject *)sub), bufs[i].d, bufs[i].n * 4);
+            }
+        }
+        tb_free(&bufs[i]);
+        if (!sub) {
+            Py_DECREF(res);
+            for (Py_ssize_t j = i + 1; j < n; ++j) tb_free(&bufs[j]);
+            free(bufs); free(txts); free(lens);
+            return NULL;
+        }
+        PyList_SET_ITEM(res, i, sub);
+    }
+    free(bufs); free(txts); free(lens);
+    return res;
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Python API: get_hardware_info
- * ══════════════════════════════════════════════════════════════ */
+static PyObject *py_tokenize_batch(PyObject *self, PyObject *arg) {
+    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
+    return py_tokenize_batch_impl(arg, 0);
+}
+
+static PyObject *py_tokenize_batch_to_list(PyObject *self, PyObject *arg) {
+    if (!PyList_Check(arg)) { PyErr_SetString(PyExc_TypeError, "Expected list[str]"); return NULL; }
+    return py_tokenize_batch_impl(arg, 1);
+}
+
 static PyObject *py_get_hardware_info(PyObject *self, PyObject *args) {
-    char brand[49]={0};
+    char brand[49] = {0};
 #if HAVE_X86
-    unsigned int a=0,b=0,c=0,d=0;
-    if (__get_cpuid_max(0x80000000u,NULL)>=0x80000004u) {
-        __get_cpuid(0x80000002u,&a,&b,&c,&d);
-        memcpy(brand,   &a,4);memcpy(brand+ 4,&b,4);memcpy(brand+ 8,&c,4);memcpy(brand+12,&d,4);
-        __get_cpuid(0x80000003u,&a,&b,&c,&d);
-        memcpy(brand+16,&a,4);memcpy(brand+20,&b,4);memcpy(brand+24,&c,4);memcpy(brand+28,&d,4);
-        __get_cpuid(0x80000004u,&a,&b,&c,&d);
-        memcpy(brand+32,&a,4);memcpy(brand+36,&b,4);memcpy(brand+40,&c,4);memcpy(brand+44,&d,4);
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000004u) {
+        __get_cpuid(0x80000002u, &a, &b, &c, &d);
+        memcpy(brand,      &a, 4); memcpy(brand + 4,  &b, 4); memcpy(brand + 8,  &c, 4); memcpy(brand + 12, &d, 4);
+        __get_cpuid(0x80000003u, &a, &b, &c, &d);
+        memcpy(brand + 16, &a, 4); memcpy(brand + 20, &b, 4); memcpy(brand + 24, &c, 4); memcpy(brand + 28, &d, 4);
+        __get_cpuid(0x80000004u, &a, &b, &c, &d);
+        memcpy(brand + 32, &a, 4); memcpy(brand + 36, &b, 4); memcpy(brand + 40, &c, 4); memcpy(brand + 44, &d, 4);
     }
-    size_t e=strlen(brand);
-    while (e>0&&brand[e-1]==' ') e--;
-    brand[e]='\0';
+    size_t e = strlen(brand);
+    while (e > 0 && brand[e - 1] == ' ') e--;
+    brand[e] = '\0';
 #endif
-    if (!brand[0]) strcpy(brand,"Unknown CPU");
+    if (!brand[0]) strcpy(brand, "Unknown CPU");
     char info[320];
-    snprintf(info,sizeof(info),"%s [Turbo/v5.7.15/64K-SA+%s/%s 64Ksets×2ways intcache=%u]",
+    snprintf(info, sizeof(info), "%s [Turbo/v6.1/%s/Pool=%d intcache=%u]",
              brand,
-#if HAVE_AVX2
+#if HAVE_AVX512
+             "AVX-512",
+#elif HAVE_AVX2
              "AVX2",
 #else
              "Scalar",
 #endif
-#ifdef _OPENMP
-             "OMP",
-#else
-             "ST",
-#endif
+             g_num_workers + 1,
              g_intcache_sz);
     return PyUnicode_FromString(info);
 }
 
-/* ══════════════════════════════════════════════════════════════
- *  Module
- * ══════════════════════════════════════════════════════════════ */
 static PyMethodDef methods[] = {
-    {"tokenize",               py_tokenize,               METH_VARARGS, "→ numpy.ndarray[int32]"},
-    {"tokenize_to_list",       py_tokenize_to_list,       METH_VARARGS, "→ list[int] (compat)"},
-    {"tokenize_batch",         py_tokenize_batch,         METH_VARARGS, "→ list[ndarray] (OMP)"},
-    {"tokenize_batch_to_list", py_tokenize_batch_to_list, METH_VARARGS, "→ list[list[int]]"},
-    {"load_dat",               py_load_dat,               METH_VARARGS, "load DAT + build caches"},
-    {"get_hardware_info",      py_get_hardware_info,      METH_VARARGS, "hw info string"},
-    {NULL,NULL,0,NULL}
+    {"load_dat",               py_load_dat,               METH_VARARGS, "Load DAT binary buffer"},
+    {"tokenize",               py_tokenize,               METH_O,       "Tokenize str -> numpy.ndarray[int32]"},
+    {"tokenize_to_list",       py_tokenize_to_list,       METH_O,       "Tokenize str -> list[int]"},
+    {"tokenize_batch",         py_tokenize_batch,         METH_O,       "Batch tokenize -> list[numpy.ndarray[int32]]"},
+    {"tokenize_batch_to_list", py_tokenize_batch_to_list, METH_O,       "Batch tokenize -> list[list[int]]"},
+    {"get_hardware_info",      py_get_hardware_info,      METH_NOARGS,  "Get CPU hardware telemetry"},
+    {NULL, NULL, 0, NULL}
 };
-static struct PyModuleDef moddef = {
-    PyModuleDef_HEAD_INIT,"crayon_turbo",
-    "CRAYON Turbo v5.7.15: 64K-SA+AVX2+OMP+numpy", -1, methods
+
+static struct PyModuleDef moduledef = {
+    PyModuleDef_HEAD_INIT,
+    "crayon_turbo",
+    "CRAYON Turbo Engine v6.1",
+    -1,
+    methods,
+    NULL,
+    NULL,
+    NULL,
+    NULL
 };
+
 PyMODINIT_FUNC PyInit_crayon_turbo(void) {
-    memset(g_par_wc,0,sizeof(g_par_wc));
     import_array();
-    return PyModule_Create(&moddef);
+    return PyModule_Create(&moduledef);
 }

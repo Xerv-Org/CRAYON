@@ -1,93 +1,93 @@
-
-import unittest
-import sys
+import mmap
 import os
 import tempfile
-import mmap
-import json
-from pathlib import Path
+import unittest
+
+from crayon.c_ext import crayon_compiler, crayon_turbo
 
 
-try:
-    from crayon.c_ext import crayon_cpu, crayon_trainer, crayon_compiler
-    EXTENSIONS_AVAILABLE = True
-except ImportError:
-    EXTENSIONS_AVAILABLE = False
+def _ref_longest_match(vocab_entries, text: str, unk_id: int = 1):
+    raw = text.encode("utf-8")
+    encoded = [(tok.encode("utf-8") if isinstance(tok, str) else tok, tid) for tok, tid in vocab_entries]
+    out = []
+    pos = 0
+    while pos < len(raw):
+        best_id = unk_id
+        best_len = 0
+        for tb, tid in encoded:
+            if tb and raw.startswith(tb, pos) and len(tb) > best_len:
+                best_id = tid
+                best_len = len(tb)
+        out.append(best_id)
+        pos += best_len if best_len > 0 else 1
+    return out
 
-@unittest.skipUnless(EXTENSIONS_AVAILABLE, "C++ extensions not available")
-class TestCrayonExtensions(unittest.TestCase):
-    
-    @classmethod
-    def setUpClass(cls):
-        # Create a small test vocabulary and build a DAT
-        cls.test_vocab = ["a", "ab", "abc", "b", "c", " ", "def"]
-        # id mapping: 0:a, 1:ab, 2:abc, 3:b, 4:c, 5:" ", 6:def
-        
-        fd, cls.temp_dat = tempfile.mkstemp(suffix=".dat")
+
+class TestCExtensions(unittest.TestCase):
+    def test_compiler_and_turbo_basic(self):
+        vocab = ["<PAD>", "<UNK>", "a", "ab", "abc", " ", "def"]
+        blob = crayon_compiler.compile_dat_bytes(vocab)
+        self.assertTrue(blob.startswith(b"CRAY"))
+        nodes = crayon_turbo.load_dat(blob, 1)
+        self.assertGreater(nodes, 0)
+
+        self.assertEqual(crayon_turbo.tokenize("abc").tolist(), [4])
+        self.assertEqual(crayon_turbo.tokenize("ab").tolist(), [3])
+        self.assertEqual(crayon_turbo.tokenize("x").tolist(), [1])
+        self.assertEqual(crayon_turbo.tokenize_to_list("abc def"), [4, 5, 6])
+
+    def test_compile_file_mmap_and_sparse_dict(self):
+        vocab = {b"\xff": 500, "hello": 10, " world": 25, " ": 2}
+        fd, path = tempfile.mkstemp(suffix=".dat")
         os.close(fd)
-        
-        # Build DAT using the NEW compiler
-        stats = crayon_compiler.compile_dat(cls.test_vocab, cls.temp_dat)
-        
-        # Load into CPU engine
-        with open(cls.temp_dat, "rb") as f:
-            cls.mmap_obj = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-            crayon_cpu.load_dat(cls.mmap_obj)
+        try:
+            stats = crayon_compiler.compile_dat(vocab, path)
+            self.assertEqual(stats["vocab_size"], 4)
+            with open(path, "rb") as fh:
+                mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    crayon_turbo.load_dat(mm, 1)
+                    self.assertEqual(crayon_turbo.tokenize("hello world").tolist(), [10, 25])
+                finally:
+                    crayon_turbo.load_dat(crayon_compiler.compile_dat_bytes(["<PAD>", "<UNK>"]), 1)
+                    mm.close()
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
 
-    @classmethod
-    def tearDownClass(cls):
-        if hasattr(cls, 'mmap_obj'):
-            # The C extension holds a reference to the mmap object
-            # If we don't clear it, closing mmap throws BufferError
-            try:
-                crayon_cpu.load_dat(b"") # clear the buffer inside crayon_cpu (hacky but it should work)
-            except Exception:
-                pass
-            try:
-                cls.mmap_obj.close()
-            except BufferError:
-                pass
-        if hasattr(cls, 'temp_dat') and os.path.exists(cls.temp_dat):
-            os.unlink(cls.temp_dat)
+    def test_longest_match_parity_including_large_parallel_chunks(self):
+        vocab = [
+            "<PAD>", "<UNK>", " ", "a", "the", " the", "un", "fortunate", "ly",
+            "unfortunate", "n't", "'s", "do", "don", "it", "...", "  ", "<|end|>",
+        ]
+        blob = crayon_compiler.compile_dat_bytes(vocab)
+        crayon_turbo.load_dat(blob, 1)
 
-    def test_compiler_version(self):
-        self.assertEqual(crayon_compiler.get_version(), "2.0.0-hyperfast")
+        samples = [
+            "",
+            "unfortunately",
+            "don't do it...  the   the <|end|>",
+            "it's unfortunate   don't",
+            ("unfortunately don't do it...  the <|end|> " * 12000),
+        ]
+        entries = [(tok, i) for i, tok in enumerate(vocab)]
+        for text in samples:
+            got = crayon_turbo.tokenize(text).tolist()
+            exp = _ref_longest_match(entries, text, unk_id=1)
+            self.assertEqual(got, exp)
+            self.assertEqual(crayon_turbo.tokenize_to_list(text), exp)
 
-    def test_cpu_hardware_info(self):
-        info = crayon_cpu.get_hardware_info()
-        self.assertIsInstance(info, str)
-        self.assertIn("[", info)
+    def test_batch_and_hardware_info(self):
+        vocab = ["<PAD>", "<UNK>", " ", "hello", "world", "test"]
+        crayon_turbo.load_dat(crayon_compiler.compile_dat_bytes(vocab), 1)
+        batch = ["hello world", "test " * 5000] * 10
+        res_np = crayon_turbo.tokenize_batch(batch)
+        res_list = crayon_turbo.tokenize_batch_to_list(batch)
+        self.assertEqual(len(res_np), len(batch))
+        for arr, lst in zip(res_np, res_list):
+            self.assertEqual(arr.tolist(), lst)
+        self.assertIn("Turbo", crayon_turbo.get_hardware_info())
 
-    def test_tokenize_simple(self):
-        # "abc" should be its own token (id 2)
-        tokens = crayon_cpu.tokenize("abc")
-        self.assertEqual(tokens, [2])
-
-    def test_tokenize_longest_match(self):
-        # "ab" + "c" vs "abc" -> should pick "abc" (id 2)
-        tokens = crayon_cpu.tokenize("abc")
-        self.assertEqual(tokens, [2])
-        
-        # "a" + "b" -> should pick "ab" (id 1)
-        tokens = crayon_cpu.tokenize("ab")
-        self.assertEqual(tokens, [1])
-
-    def test_tokenize_fallback_unk(self):
-        # "x" is not in vocab. UNK is ID 1 by convention in the engine fallback.
-        # Wait, in OUR engine, if it fails to find a match, it appends ID 1 (hardcoded fallback).
-        tokens = crayon_cpu.tokenize("x")
-        self.assertEqual(tokens, [1])
-
-    def test_trainer_basic(self):
-        corpus = b"banana banana banana"
-        # Train a small BPE. Vocab size must be > 256.
-        merges = crayon_trainer.train_fast(corpus, 260, min_freq=1, verbose=0)
-        self.assertIsInstance(merges, list)
-        self.assertGreater(len(merges), 0)
-        # Each merge is a tuple of ((token_a, token_b), new_id)
-        for m in merges:
-            self.assertIsInstance(m, tuple)
-            self.assertEqual(len(m), 2)
 
 if __name__ == "__main__":
     unittest.main()
