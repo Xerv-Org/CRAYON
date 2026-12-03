@@ -32,6 +32,7 @@ jobs:
           # Your C code uses <immintrin.h> and AVX2, which are x86 specific.
           # We explicitly force x86_64 builds to avoid failures on ARM64 runners.
           CIBW_ARCHS_LINUX: x86_64
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_ARCHS_WINDOWS: AMD64
           CIBW_ARCHS_MACOS: x86_64 arm64
           

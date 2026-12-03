@@ -38,8 +38,8 @@ jobs:
           
       - name: Verify CPU Extension
         run: |
-          python -c "from crayon.c_ext import crayon_cpu; print('✅ CPU Engine Loaded')"
-          python -c "from crayon.c_ext import crayon_cpu; print(f'Hardware: {crayon_cpu.get_hardware_info()}')"
+          python -c "from crayon.c_ext import crayon_turbo; print('✅ CPU Engine Loaded')"
+          python -c "from crayon.c_ext import crayon_turbo; print(f'Hardware: {crayon_turbo.get_hardware_info()}')"
           
       - name: Verify Trainer Extension
         run: |
@@ -73,7 +73,7 @@ jobs:
           
       - name: Run pytest (Unit Tests)
         run: |
-          pytest tests/ -v --tb=short || true
+          pytest tests/ -v --tb=short
 
   # ==========================================================================
   # JOB 2: NVIDIA CUDA ENGINE (Compilation Verification)
@@ -113,7 +113,7 @@ jobs:
           
       - name: Verify CPU Extension (Sanity Check)
         run: |
-          python3 -c "from crayon.c_ext import crayon_cpu; print('✅ CPU Engine Loaded')"
+          python3 -c "from crayon.c_ext import crayon_turbo; print('✅ CPU Engine Loaded')"
           
       - name: Verify Trainer Extension
         run: |
@@ -159,7 +159,7 @@ jobs:
           
       - name: Verify CPU Extension (Sanity Check)
         run: |
-          python3 -c "from crayon.c_ext import crayon_cpu; print('✅ CPU Engine Loaded')"
+          python3 -c "from crayon.c_ext import crayon_turbo; print('✅ CPU Engine Loaded')"
           
       - name: Verify Trainer Extension
         run: |
@@ -192,7 +192,7 @@ jobs:
           
       - name: Verify Extensions
         run: |
-          python -c "from crayon.c_ext import crayon_cpu; print('✅ CPU Engine Loaded')"
+          python -c "from crayon.c_ext import crayon_turbo; print('✅ CPU Engine Loaded')"
           python -c "from crayon.c_ext import crayon_trainer; print('✅ Trainer Engine Loaded')"
           
       - name: Run Basic Test

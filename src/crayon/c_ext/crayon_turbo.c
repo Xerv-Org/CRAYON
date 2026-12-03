@@ -11,19 +11,55 @@
 #include <Python.h>
 #include <numpy/arrayobject.h>
 
-#include <pthread.h>
-#include <sched.h>
-#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+  typedef CRITICAL_SECTION CrayonMutex;
+  #define CRAYON_MUTEX_INIT(m)   InitializeCriticalSection(m)
+  #define CRAYON_MUTEX_LOCK(m)   EnterCriticalSection(m)
+  #define CRAYON_MUTEX_UNLOCK(m) LeaveCriticalSection(m)
+  typedef HANDLE CrayonThread;
+  typedef HANDLE CrayonSem;
+  static inline void crayon_sem_init(CrayonSem *s) { *s = CreateSemaphoreA(NULL, 0, 1024, NULL); }
+  static inline void crayon_sem_post(CrayonSem *s) { ReleaseSemaphore(*s, 1, NULL); }
+  static inline void crayon_sem_wait(CrayonSem *s) { WaitForSingleObject(*s, INFINITE); }
+  static inline void crayon_sem_destroy(CrayonSem *s) { if (*s) { CloseHandle(*s); *s = NULL; } }
+#else
+  #include <pthread.h>
+  #include <sched.h>
+  #include <unistd.h>
+  typedef pthread_mutex_t CrayonMutex;
+  #define CRAYON_MUTEX_LOCK(m)   pthread_mutex_lock(m)
+  #define CRAYON_MUTEX_UNLOCK(m) pthread_mutex_unlock(m)
+  typedef pthread_t CrayonThread;
+  typedef struct { pthread_mutex_t m; pthread_cond_t c; int v; } CrayonSem;
+  static inline void crayon_sem_init(CrayonSem *s) {
+      pthread_mutex_init(&s->m, NULL); pthread_cond_init(&s->c, NULL); s->v = 0;
+  }
+  static inline void crayon_sem_post(CrayonSem *s) {
+      pthread_mutex_lock(&s->m); s->v++; pthread_cond_signal(&s->c); pthread_mutex_unlock(&s->m);
+  }
+  static inline void crayon_sem_wait(CrayonSem *s) {
+      pthread_mutex_lock(&s->m); while (s->v <= 0) pthread_cond_wait(&s->c, &s->m); s->v--; pthread_mutex_unlock(&s->m);
+  }
+  static inline void crayon_sem_destroy(CrayonSem *s) {
+      pthread_cond_destroy(&s->c); pthread_mutex_destroy(&s->m);
+  }
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
   #define HAVE_X86 1
-  #include <cpuid.h>
+  #ifdef _MSC_VER
+    #include <intrin.h>
+  #else
+    #include <cpuid.h>
+  #endif
   #include <immintrin.h>
   #ifdef __AVX2__
     #define HAVE_AVX2 1
@@ -50,6 +86,21 @@
   #define UNLIKELY(x) (x)
   #define FORCE_INLINE static inline
 #endif
+
+static inline unsigned crayon_ctz32(uint32_t x) {
+#ifdef _MSC_VER
+    unsigned long idx = 0; _BitScanForward(&idx, x); return (unsigned)idx;
+#else
+    return (unsigned)__builtin_ctz(x);
+#endif
+}
+static inline unsigned crayon_ctz64(uint64_t x) {
+#ifdef _MSC_VER
+    unsigned long idx = 0; _BitScanForward64(&idx, x); return (unsigned)idx;
+#else
+    return (unsigned)__builtin_ctzll(x);
+#endif
+}
 
 #define L1_SETS         1024u
 #define L1_SET_MASK     (L1_SETS - 1u)
@@ -148,7 +199,19 @@ static const uint64_t M16[17][2] = {
 
 static TurboState            g_default_state = {0};
 static atomic_uint_fast64_t  g_next_state_id = 1;
-static pthread_mutex_t       g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+#ifdef _WIN32
+static CrayonMutex           g_pool_mutex;
+static INIT_ONCE             g_pool_mutex_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK _init_pool_mutex_cb(PINIT_ONCE o, PVOID p, PVOID *c) {
+    (void)o; (void)p; (void)c; CRAYON_MUTEX_INIT(&g_pool_mutex); return TRUE;
+}
+#define POOL_LOCK()   do { InitOnceExecuteOnce(&g_pool_mutex_once, _init_pool_mutex_cb, NULL, NULL); CRAYON_MUTEX_LOCK(&g_pool_mutex); } while(0)
+#define POOL_UNLOCK() CRAYON_MUTEX_UNLOCK(&g_pool_mutex)
+#else
+static CrayonMutex           g_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define POOL_LOCK()   CRAYON_MUTEX_LOCK(&g_pool_mutex)
+#define POOL_UNLOCK() CRAYON_MUTEX_UNLOCK(&g_pool_mutex)
+#endif
 
 static inline int tb_ensure(TBuf *b, size_t need) {
     if (LIKELY(b->cap >= need)) return 0;
@@ -415,7 +478,7 @@ static inline uint64_t _wc_mask64(const uint8_t *p) {
 static size_t find_nonword(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     while (p + 32 <= n) {
         uint32_t b = _wc_mask32(t + p);
-        if (b != 0xFFFFFFFFu) return p + (size_t)__builtin_ctz(~b);
+        if (b != 0xFFFFFFFFu) return p + (size_t)crayon_ctz32(~b);
         p += 32;
     }
     for (; p < n; ++p) { if (!iw[t[p]]) break; }
@@ -425,7 +488,7 @@ static size_t find_nonword(const uint8_t *t, size_t p, size_t n, const uint8_t *
 static size_t find_word(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     while (p + 32 <= n) {
         uint32_t b = _wc_mask32(t + p);
-        if (b != 0) return p + (size_t)__builtin_ctz(b);
+        if (b != 0) return p + (size_t)crayon_ctz32(b);
         p += 32;
     }
     for (; p < n; ++p) { if (iw[t[p]]) break; }
@@ -547,7 +610,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
         size_t _off = _sp - blk_base; \
         uint64_t _inv = (~blk_mask) >> _off; \
         if (LIKELY(_inv != 0)) { \
-            size_t _tz = (size_t)__builtin_ctzll(_inv); \
+            size_t _tz = (size_t)crayon_ctz64(_inv); \
             if (LIKELY(_off + _tz < 64)) { \
                 (out_we) = _sp + _tz; \
             } else { \
@@ -865,11 +928,11 @@ typedef struct {
     atomic_uint    req_gen;
     atomic_uint    done_gen;
     atomic_int     sleeping;
-    sem_t          sem_wake;
+    CrayonSem      sem_wake;
 } WorkerTask;
 
 static int               g_num_workers = 0;
-static pthread_t         g_worker_tids[MAX_WORKERS];
+static CrayonThread      g_worker_tids[MAX_WORKERS];
 static WorkerTask        g_tasks[MAX_WORKERS + 1];
 static const TurboState *g_active_state = NULL;
 
@@ -919,6 +982,9 @@ static void _exec_worker_job(int wid, int kind) {
     }
 }
 
+#ifdef _WIN32
+static DWORD WINAPI _pool_thread_win(LPVOID arg);
+#endif
 static void *_pool_thread_fn(void *arg) {
     int wid = (int)(intptr_t)arg;
     WorkerTask *t = &g_tasks[wid];
@@ -940,7 +1006,7 @@ static void *_pool_thread_fn(void *arg) {
             goto have_job;
         }
         while (atomic_load_explicit(&t->req_gen, memory_order_acquire) < target) {
-            sem_wait(&t->sem_wake);
+            crayon_sem_wait(&t->sem_wake);
         }
         atomic_store_explicit(&t->sleeping, 0, memory_order_relaxed);
 
@@ -960,11 +1026,16 @@ static void _stop_pool(void) {
             uint32_t next_gen = atomic_load_explicit(&t->req_gen, memory_order_relaxed) + 1;
             t->kind = JOB_SHUTDOWN;
             atomic_store_explicit(&t->req_gen, next_gen, memory_order_seq_cst);
-            sem_post(&t->sem_wake);
+            crayon_sem_post(&t->sem_wake);
         }
         for (int i = 0; i < g_num_workers; ++i) {
+            #ifdef _WIN32
+            WaitForSingleObject(g_worker_tids[i], INFINITE);
+            CloseHandle(g_worker_tids[i]);
+#else
             pthread_join(g_worker_tids[i], NULL);
-            sem_destroy(&g_tasks[i + 1].sem_wake);
+#endif
+            crayon_sem_destroy(&g_tasks[i + 1].sem_wake);
         }
         g_pool_started = 0;
         g_num_workers = 0;
@@ -980,15 +1051,26 @@ static void _stop_pool(void) {
     state_release(&g_default_state);
 }
 
+#ifdef _WIN32
+static DWORD WINAPI _pool_thread_win(LPVOID arg) { _pool_thread_fn(arg); return 0; }
+#endif
 static int _detect_available_cpus(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (si.dwNumberOfProcessors > 1) ? (int)si.dwNumberOfProcessors : 1;
+#else
+#ifdef __linux__
     cpu_set_t set;
     CPU_ZERO(&set);
     if (sched_getaffinity(0, sizeof(set), &set) == 0) {
         int c = CPU_COUNT(&set);
         if (c >= 1) return c;
     }
+#endif
     long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
     return (nprocs > 1) ? (int)nprocs : 1;
+#endif
 }
 
 static void _start_pool(void) {
@@ -1011,9 +1093,14 @@ static void _start_pool(void) {
         atomic_init(&t->req_gen, 0);
         atomic_init(&t->done_gen, 0);
         atomic_init(&t->sleeping, 0);
-        sem_init(&t->sem_wake, 0, 0);
+        crayon_sem_init(&t->sem_wake);
+        #ifdef _WIN32
+        g_worker_tids[g_num_workers] = CreateThread(NULL, 0, _pool_thread_win, (LPVOID)(intptr_t)i, 0, NULL);
+        if (g_worker_tids[g_num_workers] == NULL) {
+#else
         if (pthread_create(&g_worker_tids[g_num_workers], NULL, _pool_thread_fn, (void *)(intptr_t)i) != 0) {
-            sem_destroy(&t->sem_wake);
+#endif
+            crayon_sem_destroy(&t->sem_wake);
             break;
         }
         g_num_workers++;
@@ -1029,7 +1116,7 @@ static void _dispatch_pool(int kind, int n_workers) {
         t->kind = kind;
         atomic_store_explicit(&t->req_gen, next_gen, memory_order_seq_cst);
         if (atomic_load_explicit(&t->sleeping, memory_order_seq_cst)) {
-            sem_post(&t->sem_wake);
+            crayon_sem_post(&t->sem_wake);
         }
     }
 
@@ -1225,10 +1312,10 @@ static PyObject *state_tokenize(TurboState *st, PyObject *arg) {
         int32_t sbuf[STACK_TOK_CAP];
         size_t total_n = 0;
         Py_BEGIN_ALLOW_THREADS
-        pthread_mutex_lock(&g_pool_mutex);
+        POOL_LOCK();
         WorkerCache *wc0 = _get_worker_cache(0);
         if (wc0) total_n = tokenize_one(st, (const uint8_t *)text, (size_t)len, sbuf, wc0);
-        pthread_mutex_unlock(&g_pool_mutex);
+        POOL_UNLOCK();
         Py_END_ALLOW_THREADS
 
         npy_intp dims[1] = {(npy_intp)total_n};
@@ -1244,7 +1331,7 @@ static PyObject *state_tokenize(TurboState *st, PyObject *arg) {
     int32_t *out_buf = NULL;
 
     Py_BEGIN_ALLOW_THREADS
-    pthread_mutex_lock(&g_pool_mutex);
+    POOL_LOCK();
     rc = tokenize_parallel(st, (const uint8_t *)text, (size_t)len, &n_threads, &total_n);
     if (rc == 0 && total_n > 0) {
         out_buf = (int32_t *)malloc(total_n * sizeof(int32_t));
@@ -1264,7 +1351,7 @@ static PyObject *state_tokenize(TurboState *st, PyObject *arg) {
             _dispatch_pool(JOB_PARALLEL_COPY, n_threads - 1);
         }
     }
-    pthread_mutex_unlock(&g_pool_mutex);
+    POOL_UNLOCK();
     Py_END_ALLOW_THREADS
 
     if (rc != 0) {
@@ -1311,10 +1398,10 @@ static PyObject *state_tokenize_to_list(TurboState *st, PyObject *arg) {
         int32_t sbuf[STACK_TOK_CAP];
         size_t total_n = 0;
         Py_BEGIN_ALLOW_THREADS
-        pthread_mutex_lock(&g_pool_mutex);
+        POOL_LOCK();
         WorkerCache *wc0 = _get_worker_cache(0);
         if (wc0) total_n = tokenize_one(st, (const uint8_t *)text, (size_t)len, sbuf, wc0);
-        pthread_mutex_unlock(&g_pool_mutex);
+        POOL_UNLOCK();
         Py_END_ALLOW_THREADS
         return ids_to_pylist(st, sbuf, (Py_ssize_t)total_n);
     }
@@ -1325,7 +1412,7 @@ static PyObject *state_tokenize_to_list(TurboState *st, PyObject *arg) {
     int32_t *out_buf = NULL;
 
     Py_BEGIN_ALLOW_THREADS
-    pthread_mutex_lock(&g_pool_mutex);
+    POOL_LOCK();
     rc = tokenize_parallel(st, (const uint8_t *)text, (size_t)len, &n_threads, &total_n);
     if (rc == 0 && total_n > 0) {
         out_buf = (int32_t *)malloc(total_n * sizeof(int32_t));
@@ -1342,7 +1429,7 @@ static PyObject *state_tokenize_to_list(TurboState *st, PyObject *arg) {
             }
         }
     }
-    pthread_mutex_unlock(&g_pool_mutex);
+    POOL_UNLOCK();
     Py_END_ALLOW_THREADS
 
     if (rc != 0) {
@@ -1395,7 +1482,7 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
     }
 
     Py_BEGIN_ALLOW_THREADS
-    pthread_mutex_lock(&g_pool_mutex);
+    POOL_LOCK();
     if (g_num_workers > 0 && n > 1 && total_bytes >= 32 * 1024) {
         int nw = (n - 1 < g_num_workers) ? (int)(n - 1) : g_num_workers;
         g_active_state = st;
@@ -1418,7 +1505,7 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
             }
         }
     }
-    pthread_mutex_unlock(&g_pool_mutex);
+    POOL_UNLOCK();
     Py_END_ALLOW_THREADS
 
     PyObject *res = PyList_New(n);
@@ -1488,6 +1575,15 @@ static PyObject *engine_close(TurboEngineObject *self, PyObject *args) {
 static PyObject *format_hw_info(uint32_t intcache_sz) {
     char brand[49] = {0};
 #if HAVE_X86
+#ifdef _MSC_VER
+    int regs[4] = {0};
+    __cpuid(regs, 0x80000000);
+    if ((unsigned int)regs[0] >= 0x80000004u) {
+        __cpuid(regs, 0x80000002); memcpy(brand,      regs, 16);
+        __cpuid(regs, 0x80000003); memcpy(brand + 16, regs, 16);
+        __cpuid(regs, 0x80000004); memcpy(brand + 32, regs, 16);
+    }
+#else
     unsigned int a = 0, b = 0, c = 0, d = 0;
     if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000004u) {
         __get_cpuid(0x80000002u, &a, &b, &c, &d);
@@ -1497,6 +1593,7 @@ static PyObject *format_hw_info(uint32_t intcache_sz) {
         __get_cpuid(0x80000004u, &a, &b, &c, &d);
         memcpy(brand + 32, &a, 4); memcpy(brand + 36, &b, 4); memcpy(brand + 40, &c, 4); memcpy(brand + 44, &d, 4);
     }
+#endif
     size_t e = strlen(brand);
     while (e > 0 && brand[e - 1] == ' ') e--;
     brand[e] = '\0';

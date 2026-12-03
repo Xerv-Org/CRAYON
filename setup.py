@@ -74,7 +74,9 @@ def get_extensions():
 
     if is_win:
         cpp_args = ["/O2", "/std:c++17", "/W3"]
-        c_args = ["/O2", "/W3"]
+        c_args = ["/O2", "/std:c11", "/experimental:c11atomics", "/W3"]
+        if is_x86:
+            c_args.append("/arch:AVX2")
         c_link = []
     else:
         cpp_args = ["-O3", "-std=c++17", "-fPIC", "-Wall", "-Wextra"]
