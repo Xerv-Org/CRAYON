@@ -1,6 +1,6 @@
 /*
  * CRAYON TURBO ENGINE v6.3
- * High-throughput SIMD (AVX2 / AVX-512) + Multi-Worker DAT Tokenizer.
+ * High-throughput SIMD (AVX2) + Multi-Worker DAT Tokenizer.
  */
 
 #define _GNU_SOURCE
@@ -74,15 +74,9 @@
   #else
     #define HAVE_AVX2 0
   #endif
-  #if defined(__AVX512F__) && defined(__AVX512BW__)
-    #define HAVE_AVX512 1
-  #else
-    #define HAVE_AVX512 0
-  #endif
 #else
   #define HAVE_X86 0
   #define HAVE_AVX2 0
-  #define HAVE_AVX512 0
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -118,6 +112,14 @@ static inline unsigned crayon_ctz64(uint64_t x) {
 #define WC_WAYS         2u
 #define L1_TOTAL        L1_SETS
 #define L2_TOTAL        (L2_SETS * WC_WAYS)
+
+#define PHRASE_SETS     4096u
+#define PHRASE_MASK     (PHRASE_SETS - 1u)
+#define PHRASE_WAYS     2u
+#define PHRASE_TOTAL    (PHRASE_SETS * PHRASE_WAYS)
+#define PHRASE_MAX_LEN  24u
+#define PHRASE_MAX_TOKS 8u
+#define EXT_WORD_BIT    0x8000u
 
 #define MAX_WORD_LEN    128
 #define MAX_WORKERS     64
@@ -164,6 +166,15 @@ typedef struct {
 } TBuf;
 
 typedef struct {
+    _Alignas(64) uint8_t bytes[24];
+    uint32_t len_mask;
+    uint8_t  clen;
+    uint8_t  ntoks;
+    uint16_t last_nwc;
+    int32_t  ids[8];
+} PhraseEntry;
+
+typedef struct {
     DATNode       *nodes;
     Root2         *root2;
     uint32_t       size;
@@ -174,6 +185,7 @@ typedef struct {
     int32_t        byte_lut[256];
     int32_t        fast_sep_lut[256];
     uint16_t       nwc_bit[256];
+    uint16_t       cross_bit[256];
     uint8_t        isword[256];
     uint8_t        can_extend[256];
     uint8_t        cross_after_word[256];
@@ -290,7 +302,10 @@ static void _build_luts(TurboState *st) {
     }
     memset(st->nwc_bit, 0, sizeof(st->nwc_bit));
     for (int c = 0; c < 256; ++c) {
-        if (st->isword[c]) continue;
+        if (st->isword[c]) {
+            st->cross_bit[c] = EXT_WORD_BIT;
+            continue;
+        }
         uint16_t b;
         switch (c) {
             case ' ':  b = 1u << 0;  break;
@@ -307,10 +322,10 @@ static void _build_luts(TurboState *st) {
             case '=':  b = 1u << 11; break;
             case ';':  b = 1u << 12; break;
             case '[':  b = 1u << 13; break;
-            case '\r': case '\t': b = 1u << 14; break;
-            default:   b = 1u << 15; break;
+            default:   b = 1u << 14; break;
         }
         st->nwc_bit[c] = b;
+        st->cross_bit[c] = b;
     }
     memset(st->can_extend, 0, sizeof(st->can_extend));
     memset(st->cross_after_word, 0, sizeof(st->cross_after_word));
@@ -356,6 +371,8 @@ static void _build_luts(TurboState *st) {
             if ((uint32_t)c < 256u) {
                 if (!st->isword[c]) {
                     nodes[p].nwc_mask |= st->nwc_bit[c];
+                } else {
+                    nodes[p].nwc_mask |= EXT_WORD_BIT;
                 }
                 int32_t gp = nodes[p].check;
                 if (gp >= 0 && (uint32_t)gp < st->size) {
@@ -447,19 +464,6 @@ static inline uint64_t word_key(const uint8_t * restrict d, size_t n) {
     return (h & 0x00FFFFFFFFFFFFFFULL) | ((uint64_t)n << 56);
 }
 
-#if HAVE_AVX512
-static inline uint64_t _wc_mask64(const uint8_t *p) {
-    __m512i c = _mm512_loadu_si512((const void *)p);
-    __mmask64 m =
-        (_mm512_cmpge_epi8_mask(c, _mm512_set1_epi8('A')) & _mm512_cmple_epi8_mask(c, _mm512_set1_epi8('Z'))) |
-        (_mm512_cmpge_epi8_mask(c, _mm512_set1_epi8('a')) & _mm512_cmple_epi8_mask(c, _mm512_set1_epi8('z'))) |
-        (_mm512_cmpge_epi8_mask(c, _mm512_set1_epi8('0')) & _mm512_cmple_epi8_mask(c, _mm512_set1_epi8('9'))) |
-        _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8('_')) |
-        _mm512_cmplt_epi8_mask(c, _mm512_setzero_si512());
-    return (uint64_t)m;
-}
-#endif
-
 #if HAVE_AVX2
 static inline uint32_t _wc_mask32(const uint8_t *p) {
     __m256i c = _mm256_loadu_si256((const __m256i *)p);
@@ -475,13 +479,11 @@ static inline uint32_t _wc_mask32(const uint8_t *p) {
         _mm256_or_si256(_mm256_or_si256(wu, wl), _mm256_or_si256(wd, ws)), wh));
 }
 
-#if !HAVE_AVX512
 static inline uint64_t _wc_mask64(const uint8_t *p) {
     uint64_t lo = (uint64_t)_wc_mask32(p);
     uint64_t hi = (uint64_t)_wc_mask32(p + 32);
     return lo | (hi << 32);
 }
-#endif
 
 static size_t find_nonword(const uint8_t *t, size_t p, size_t n, const uint8_t *iw) {
     while (p + 32 <= n) {
@@ -558,9 +560,10 @@ static inline int dat_match(const TurboState * restrict st, const uint8_t * rest
 
 typedef struct {
     _Alignas(64) L1Entry l1[L1_TOTAL];
-    WCEntry *l2;
-    TBuf     out;
-    uint64_t state_id;
+    WCEntry     *l2;
+    PhraseEntry *phrase;
+    TBuf         out;
+    uint64_t     state_id;
 } WorkerCache;
 
 static WorkerCache *g_wcache[MAX_WORKERS + 1];
@@ -572,14 +575,32 @@ static WorkerCache *_get_worker_cache(int idx) {
         if (!wc) return NULL;
         memset(wc, 0, sizeof(WorkerCache));
         wc->l2 = (WCEntry *)crayon_aligned_alloc(64, L2_TOTAL * sizeof(WCEntry));
-        if (!wc->l2) {
+        wc->phrase = (PhraseEntry *)crayon_aligned_alloc(64, PHRASE_TOTAL * sizeof(PhraseEntry));
+        if (!wc->l2 || !wc->phrase) {
+            crayon_aligned_free(wc->l2);
+            crayon_aligned_free(wc->phrase);
             crayon_aligned_free(wc);
             return NULL;
         }
         memset(wc->l2, 0, L2_TOTAL * sizeof(WCEntry));
+        memset(wc->phrase, 0, PHRASE_TOTAL * sizeof(PhraseEntry));
         g_wcache[idx] = wc;
     }
     return wc;
+}
+
+static inline uint32_t hash_phrase16(const uint8_t *p) {
+    uint64_t a, b;
+    memcpy(&a, p, 8);
+    memcpy(&b, p + 8, 8);
+#if HAVE_X86 && defined(__SSE4_2__)
+    uint64_t h = __builtin_ia32_crc32di(0x9e3779b97f4a7c15ULL, a);
+    h = __builtin_ia32_crc32di(h, b);
+    return (uint32_t)(h ^ (h >> 16));
+#else
+    uint64_t h = (a * 11400714819323198485ULL) ^ (b * 14029467366897019727ULL);
+    return (uint32_t)(h ^ (h >> 32));
+#endif
 }
 
 FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t * restrict text,
@@ -588,22 +609,31 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
     if (UNLIKELY(wcache->state_id != st->state_id)) {
         memset(wcache->l1, 0, sizeof(wcache->l1));
         memset(wcache->l2, 0, L2_TOTAL * sizeof(WCEntry));
+        memset(wcache->phrase, 0, PHRASE_TOTAL * sizeof(PhraseEntry));
         wcache->state_id = st->state_id;
     }
 
     L1Entry * restrict l1 = wcache->l1;
     WCEntry * restrict l2 = wcache->l2;
+    PhraseEntry * restrict pcache = wcache->phrase;
     const int32_t * restrict blut = st->byte_lut;
     const int32_t * restrict fsep = st->fast_sep_lut;
     const uint8_t * restrict isw_lut = st->isword;
     const uint8_t * restrict ce = st->can_extend;
     const uint16_t * restrict nwc_bit = st->nwc_bit;
+    const uint16_t * restrict cross_bit = st->cross_bit;
     const int32_t unk = st->unk_id;
 
     int32_t * restrict op = dst;
     size_t pos = 0;
+    size_t phrase_pos = 0;
+    int32_t *phrase_op = dst;
+    size_t phrase_prev_pos = 0;
+    int32_t *phrase_prev_op = dst;
+    uint16_t phrase_prev_nwc = 0xFFFFu;
+    int phrase_active = 0;
 
-#if HAVE_AVX2 || HAVE_AVX512
+#if HAVE_AVX2
     size_t blk_base = 0;
     size_t blk_end = 0;
     uint64_t blk_mask = 0;
@@ -671,6 +701,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                 if (_nt == 3) *op++ = _l1e->ids[2]; \
             } \
             pos = _we; \
+            seg_nwc = _l1e->nwc_mask; \
             break; \
         } \
         uint64_t _key = ((uint64_t)_h) | ((uint64_t)_wl << 56) | (((_v0 ^ _v1) & 0xFFFFFFULL) << 32); \
@@ -692,6 +723,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                 _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2]; \
             } \
             pos = _we; \
+            seg_nwc = (uint16_t)_e0->nwc_mask; \
             break; \
         } \
         if (UNLIKELY(_e1->key == _key && _e1->ntoks > 0)) { \
@@ -711,6 +743,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                 _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2]; \
             } \
             pos = _we; \
+            seg_nwc = (uint16_t)_e0->nwc_mask; \
             break; \
         } \
         size_t _wp = _ws; \
@@ -744,6 +777,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
             break; \
         } \
         pos = _we; \
+        seg_nwc = _last_nwc; \
     } else if (_wl <= MAX_WORD_LEN) { \
         uint64_t _key = word_key(text + _ws, _wl); \
         uint32_t _si = (uint32_t)((_key * 11400714819323198485ULL) >> 48) & L2_SET_MASK; \
@@ -756,6 +790,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
             int _nt = _e0->ntoks; \
             for (int _k = 0; _k < _nt; ++_k) *op++ = _e0->ids[_k]; \
             pos = _we; \
+            seg_nwc = (uint16_t)_e0->nwc_mask; \
             break; \
         } \
         if (UNLIKELY(_e1->key == _key && _e1->ntoks > 0)) { \
@@ -767,6 +802,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
             int _nt = _e0->ntoks; \
             for (int _k = 0; _k < _nt; ++_k) *op++ = _e0->ids[_k]; \
             pos = _we; \
+            seg_nwc = (uint16_t)_e0->nwc_mask; \
             break; \
         } \
         size_t _wp = _ws; \
@@ -791,6 +827,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
             break; \
         } \
         pos = _we; \
+        seg_nwc = _last_nwc; \
     } else { \
         CAW_FALLBACK(_ws, _we); \
     } \
@@ -798,11 +835,59 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
 
     while (pos < len) {
         uint8_t c0 = text[pos];
+#if HAVE_AVX2
+        if (!phrase_active && LIKELY(pos + 32 <= len)) {
+        probe_phrase:;
+            if (LIKELY(pos + 32 <= len)) {
+                uint32_t ph = hash_phrase16(text + pos) & PHRASE_MASK;
+                PhraseEntry * restrict pe0 = &pcache[ph * 2];
+                PhraseEntry * restrict pe1 = pe0 + 1;
+                __m256i tv = _mm256_loadu_si256((const __m256i *)(text + pos));
+                if (LIKELY(pe0->ntoks > 0)) {
+                    __m256i pv = _mm256_load_si256((const __m256i *)pe0->bytes);
+                    uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(tv, pv));
+                    if (LIKELY(((~eq) & pe0->len_mask) == 0)) {
+                        size_t npos = pos + pe0->clen;
+                        if (LIKELY(npos == len || !(pe0->last_nwc & cross_bit[text[npos]]))) {
+                            __m256i id0 = _mm256_load_si256((const __m256i *)pe0->ids);
+                            _mm256_storeu_si256((__m256i *)op, id0);
+                            op += pe0->ntoks;
+                            pos = npos;
+                            goto probe_phrase;
+                        }
+                    }
+                }
+                if (UNLIKELY(pe1->ntoks > 0)) {
+                    __m256i pv = _mm256_load_si256((const __m256i *)pe1->bytes);
+                    uint32_t eq = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(tv, pv));
+                    if (LIKELY(((~eq) & pe1->len_mask) == 0)) {
+                        size_t npos = pos + pe1->clen;
+                        if (LIKELY(npos == len || !(pe1->last_nwc & cross_bit[text[npos]]))) {
+                            PhraseEntry tmp = *pe0; *pe0 = *pe1; *pe1 = tmp;
+                            __m256i id0 = _mm256_load_si256((const __m256i *)pe0->ids);
+                            _mm256_storeu_si256((__m256i *)op, id0);
+                            op += pe0->ntoks;
+                            pos = npos;
+                            goto probe_phrase;
+                        }
+                    }
+                }
+                phrase_active = 1;
+                phrase_pos = pos;
+                phrase_op = op;
+                phrase_prev_pos = pos;
+                phrase_prev_op = op;
+                phrase_prev_nwc = 0xFFFFu;
+                c0 = text[pos];
+            }
+        }
+#endif
+        uint16_t seg_nwc = 0xFFFFu;
 
         if (space_prefix && LIKELY(c0 == ' ' && pos + 1 < len && isw_lut[text[pos + 1]])) {
             size_t ws = pos;
             size_t we;
-#if HAVE_AVX2 || HAVE_AVX512
+#if HAVE_AVX2
             NEXT_WORD_END(ws + 2, we);
 #else
             we = find_nonword(text, ws + 2, len, isw_lut);
@@ -810,13 +895,10 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
             do {
                 WORD_LOOKUP_AND_EMIT(ws, we);
             } while (0);
-            continue;
-        }
-
-        if (isw_lut[c0]) {
+        } else if (isw_lut[c0]) {
             size_t ws = pos;
             size_t we;
-#if HAVE_AVX2 || HAVE_AVX512
+#if HAVE_AVX2
             NEXT_WORD_END(ws + 1, we);
 #else
             we = find_nonword(text, ws + 1, len, isw_lut);
@@ -830,6 +912,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                 while (LIKELY(pos < len) && (sep = fsep[text[pos]]) >= 0) {
                     *op++ = sep;
                     pos++;
+                    seg_nwc = 0;
                 }
             }
         } else {
@@ -837,6 +920,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
             if (sep0 >= 0) {
                 *op++ = sep0;
                 pos++;
+                seg_nwc = 0;
                 int32_t sep;
                 while (LIKELY(pos < len) && (sep = fsep[text[pos]]) >= 0) {
                     *op++ = sep;
@@ -844,26 +928,131 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
                 }
             } else {
                 size_t ne = find_word(text, pos, len, isw_lut);
-                size_t wp = pos;
-                while (wp < ne) {
-                    if (space_prefix && text[wp] == ' ' && wp + 1 == ne && ne < len && isw_lut[text[ne]]) {
-                        break;
-                    }
-                    uint8_t cx = text[wp];
-                    if (!ce[cx]) {
-                        int32_t lt = blut[cx];
-                        *op++ = (lt >= 0) ? lt : unk;
-                        wp++;
-                    } else {
-                        int32_t tid;
-                        int ml = dat_match(st, text, len, wp, &tid, NULL);
-                        if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
-                        else        { *op++ = unk; wp++; }
-                    }
+                if (space_prefix && ne > pos && text[ne - 1] == ' ' && ne < len && isw_lut[text[ne]]) {
+                    ne--;
                 }
-                pos = wp;
+                size_t nwl = ne - pos;
+                if (nwl >= 2 && nwl <= 16 && pos + 16 <= len &&
+                    (ne == len || !(st->pair_bits[text[ne - 1]][text[ne] >> 6] & (1ULL << (text[ne] & 63))))) {
+                    uint64_t _v0, _v1;
+                    memcpy(&_v0, text + pos, 8);
+                    memcpy(&_v1, text + pos + 8, 8);
+                    _v0 &= M16[nwl][0];
+                    _v1 &= M16[nwl][1];
+                    uint32_t _h = hash16_fast(_v0, _v1, nwl);
+                    L1Entry * restrict _l1e = &l1[_h & L1_SET_MASK];
+                    if (LIKELY(_l1e->v0 == _v0 && _l1e->v1 == _v1 && _l1e->wlen == (uint8_t)nwl)) {
+                        uint8_t _nt = _l1e->ntoks;
+                        *op++ = _l1e->ids[0];
+                        if (_nt >= 2) *op++ = _l1e->ids[1];
+                        if (_nt == 3) *op++ = _l1e->ids[2];
+                        seg_nwc = _l1e->nwc_mask;
+                        pos = ne;
+                        goto nw_done;
+                    }
+                    uint64_t _key = ((uint64_t)_h) | ((uint64_t)nwl << 56) | (((_v0 ^ _v1) & 0xFFFFFFULL) << 32);
+                    uint32_t _si = (_h ^ (_h >> 15)) & L2_SET_MASK;
+                    WCEntry *_e0 = &l2[_si * 2], *_e1 = _e0 + 1;
+                    if (LIKELY(_e0->key == _key && _e0->ntoks > 0)) {
+                        int _nt = _e0->ntoks;
+                        *op++ = _e0->ids[0];
+                        if (_nt >= 2) *op++ = _e0->ids[1];
+                        if (_nt >= 3) *op++ = _e0->ids[2];
+                        if (_nt == 4) *op++ = _e0->ids[3];
+                        if (_nt <= 3) {
+                            _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)nwl;
+                            _l1e->ntoks = (uint8_t)_nt; _l1e->nwc_mask = (uint16_t)_e0->nwc_mask;
+                            _l1e->ids[0] = _e0->ids[0]; _l1e->ids[1] = _e0->ids[1]; _l1e->ids[2] = _e0->ids[2];
+                        }
+                        seg_nwc = (uint16_t)_e0->nwc_mask;
+                        pos = ne;
+                        goto nw_done;
+                    }
+                    size_t wp = pos;
+                    int32_t _ts[4] = {-1, -1, -1, -1};
+                    int _cnt = 0;
+                    uint16_t _lnwc = 0xFFFFu;
+                    while (wp < ne) {
+                        uint8_t cx = text[wp];
+                        if (!ce[cx]) {
+                            int32_t lt = blut[cx];
+                            int32_t t = (lt >= 0) ? lt : unk;
+                            *op++ = t;
+                            if (_cnt < 4) _ts[_cnt] = t;
+                            _cnt++;
+                            wp++;
+                            _lnwc = 0;
+                        } else {
+                            int32_t tid;
+                            int ml = dat_match(st, text, ne, wp, &tid, &_lnwc);
+                            if (ml > 0) { *op++ = tid; if (_cnt < 4) _ts[_cnt] = tid; _cnt++; wp += (size_t)ml; }
+                            else        { *op++ = unk; if (_cnt < 4) _ts[_cnt] = unk; _cnt++; wp++; _lnwc = 0xFFFFu; }
+                        }
+                    }
+                    *_e1 = *_e0;
+                    _e0->key = _key;
+                    _e0->nwc_mask = _lnwc;
+                    if (_cnt >= 1 && _cnt <= 4) {
+                        _e0->ntoks = _cnt;
+                        _e0->ids[0] = _ts[0]; _e0->ids[1] = _ts[1]; _e0->ids[2] = _ts[2]; _e0->ids[3] = _ts[3];
+                        if (_cnt <= 3) {
+                            _l1e->v0 = _v0; _l1e->v1 = _v1; _l1e->wlen = (uint8_t)nwl;
+                            _l1e->ntoks = (uint8_t)_cnt; _l1e->nwc_mask = _lnwc;
+                            _l1e->ids[0] = _ts[0]; _l1e->ids[1] = _ts[1]; _l1e->ids[2] = _ts[2];
+                        }
+                    } else {
+                        _e0->ntoks = 0;
+                    }
+                    seg_nwc = _lnwc;
+                    pos = wp;
+                } else {
+                    size_t wp = pos;
+                    while (wp < ne) {
+                        uint8_t cx = text[wp];
+                        if (!ce[cx]) {
+                            int32_t lt = blut[cx];
+                            *op++ = (lt >= 0) ? lt : unk;
+                            wp++;
+                            seg_nwc = 0;
+                        } else {
+                            int32_t tid;
+                            int ml = dat_match(st, text, len, wp, &tid, &seg_nwc);
+                            if (ml > 0) { *op++ = tid; wp += (size_t)ml; }
+                            else        { *op++ = unk; wp++; seg_nwc = 0xFFFFu; }
+                        }
+                    }
+                    pos = wp;
+                }
+            nw_done:;
             }
         }
+#if HAVE_AVX2
+        if (phrase_active) {
+            size_t plen = pos - phrase_pos;
+            size_t ptoks = (size_t)(op - phrase_op);
+            if (plen <= PHRASE_MAX_LEN && ptoks <= PHRASE_MAX_TOKS) {
+                phrase_prev_pos = pos;
+                phrase_prev_op = op;
+                phrase_prev_nwc = seg_nwc;
+            } else {
+                size_t c_len = phrase_prev_pos - phrase_pos;
+                size_t c_toks = (size_t)(phrase_prev_op - phrase_op);
+                if (c_len >= 4 && c_toks >= 2 && phrase_pos + 32 <= len) {
+                    uint32_t ph = hash_phrase16(text + phrase_pos) & PHRASE_MASK;
+                    PhraseEntry * restrict pe0 = &pcache[ph * 2];
+                    PhraseEntry * restrict pe1 = pe0 + 1;
+                    *pe1 = *pe0;
+                    memcpy(pe0->bytes, text + phrase_pos, 24);
+                    memcpy(pe0->ids, phrase_op, c_toks * sizeof(int32_t));
+                    pe0->len_mask = (1u << c_len) - 1u;
+                    pe0->clen = (uint8_t)c_len;
+                    pe0->ntoks = (uint8_t)c_toks;
+                    pe0->last_nwc = phrase_prev_nwc;
+                }
+                phrase_active = 0;
+            }
+        }
+#endif
     }
 
 #undef WORD_LOOKUP_AND_EMIT
@@ -963,7 +1152,7 @@ static void _exec_worker_job(int wid, int kind) {
         WorkerTask *t = &g_tasks[wid];
         if (t->len > 0 && wc && st) {
             wc->out.n = 0;
-            if (tb_ensure(&wc->out, t->len + 8) == 0) {
+            if (tb_ensure(&wc->out, t->len + 32) == 0) {
                 wc->out.n = tokenize_one(st, t->text, t->len, wc->out.d, wc);
             }
         } else if (wc) {
@@ -1053,6 +1242,7 @@ static void _stop_pool(void) {
             if (g_wcache[i]) {
                 tb_free(&g_wcache[i]->out);
                 crayon_aligned_free(g_wcache[i]->l2);
+                crayon_aligned_free(g_wcache[i]->phrase);
                 crayon_aligned_free(g_wcache[i]);
                 g_wcache[i] = NULL;
             }
@@ -1185,7 +1375,7 @@ static int tokenize_parallel(const TurboState *st, const uint8_t *text, size_t l
     if (n_threads == 1) {
         WorkerCache *wc0 = _get_worker_cache(0);
         if (!wc0) return -1;
-        if (tb_ensure(&wc0->out, len + 8) != 0) return -1;
+        if (tb_ensure(&wc0->out, len + 32) != 0) return -1;
         wc0->out.n = tokenize_one(st, text, len, wc0->out.d, wc0);
         *out_threads = 1;
         *out_total = wc0->out.n;
@@ -1214,7 +1404,7 @@ static int tokenize_parallel(const TurboState *st, const uint8_t *text, size_t l
     if (actual == 1) {
         WorkerCache *wc0 = _get_worker_cache(0);
         if (!wc0) return -1;
-        if (tb_ensure(&wc0->out, len + 8) != 0) return -1;
+        if (tb_ensure(&wc0->out, len + 32) != 0) return -1;
         wc0->out.n = tokenize_one(st, text, len, wc0->out.d, wc0);
         *out_threads = 1;
         *out_total = wc0->out.n;
@@ -1325,7 +1515,7 @@ static PyObject *state_tokenize(TurboState *st, PyObject *arg) {
     if (UNLIKELY(!text)) return NULL;
 
     if (len <= (Py_ssize_t)STACK_TOK_CAP) {
-        int32_t sbuf[STACK_TOK_CAP];
+        int32_t sbuf[STACK_TOK_CAP + 32];
         size_t total_n = 0;
         Py_BEGIN_ALLOW_THREADS
         POOL_LOCK();
@@ -1355,7 +1545,7 @@ static PyObject *state_tokenize(TurboState *st, PyObject *arg) {
             rc = -1;
         } else if (n_threads == 1) {
             memcpy(out_buf, _get_worker_cache(0)->out.d, total_n * sizeof(int32_t));
-        } else if (total_n < 131072) {
+        } else if (total_n < 524288) {
             for (int i = 0; i < n_threads; ++i) {
                 WorkerCache *wc = _get_worker_cache(i);
                 if (wc && wc->out.n > 0) {
@@ -1411,7 +1601,7 @@ static PyObject *state_tokenize_to_list(TurboState *st, PyObject *arg) {
     if (UNLIKELY(!text)) return NULL;
 
     if (len <= (Py_ssize_t)STACK_TOK_CAP) {
-        int32_t sbuf[STACK_TOK_CAP];
+        int32_t sbuf[STACK_TOK_CAP + 32];
         size_t total_n = 0;
         Py_BEGIN_ALLOW_THREADS
         POOL_LOCK();
@@ -1486,8 +1676,8 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
             return NULL;
         }
         offs[i] = slab_ints;
-        size_t padded = (((size_t)lens[i] + 15u) & ~(size_t)15u);
-        slab_ints += padded ? padded : 16u;
+        size_t padded = (((size_t)lens[i] + 31u) & ~(size_t)15u);
+        slab_ints += padded ? padded : 32u;
         total_bytes += (size_t)lens[i];
     }
 
@@ -1499,7 +1689,7 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
 
     Py_BEGIN_ALLOW_THREADS
     POOL_LOCK();
-    if (g_num_workers > 0 && n > 1 && total_bytes >= 32 * 1024) {
+    if (g_num_workers > 0 && n > 1 && total_bytes >= 16 * 1024) {
         int nw = (n - 1 < g_num_workers) ? (int)(n - 1) : g_num_workers;
         g_active_state = st;
         g_batch_txts = txts;
@@ -1529,6 +1719,15 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
         free(slab); free(txts); free(lens); free(offs); free(cnts);
         return NULL;
     }
+    PyObject *cap = NULL;
+    if (!as_list) {
+        cap = PyCapsule_New(slab, NULL, _free_capsule);
+        if (!cap) {
+            free(slab); free(txts); free(lens); free(offs); free(cnts);
+            Py_DECREF(res);
+            return NULL;
+        }
+    }
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject *sub;
         const int32_t *src = slab + offs[i];
@@ -1537,17 +1736,27 @@ static PyObject *state_tokenize_batch_impl(TurboState *st, PyObject *sl, int as_
             sub = ids_to_pylist(st, src, (Py_ssize_t)cnt);
         } else {
             npy_intp dims[1] = {(npy_intp)cnt};
-            sub = PyArray_SimpleNew(1, dims, NPY_INT32);
-            if (sub && cnt) memcpy(PyArray_DATA((PyArrayObject *)sub), src, cnt * sizeof(int32_t));
+            sub = PyArray_SimpleNewFromData(1, dims, NPY_INT32, (void *)src);
+            if (sub) {
+                Py_INCREF(cap);
+                if (PyArray_SetBaseObject((PyArrayObject *)sub, cap) < 0) {
+                    Py_DECREF(sub);
+                    sub = NULL;
+                }
+            }
         }
         if (!sub) {
             Py_DECREF(res);
-            free(slab); free(txts); free(lens); free(offs); free(cnts);
+            if (as_list) free(slab);
+            else Py_DECREF(cap);
+            free(txts); free(lens); free(offs); free(cnts);
             return NULL;
         }
         PyList_SET_ITEM(res, i, sub);
     }
-    free(slab); free(txts); free(lens); free(offs); free(cnts);
+    if (as_list) free(slab);
+    else Py_DECREF(cap);
+    free(txts); free(lens); free(offs); free(cnts);
     return res;
 }
 
@@ -1618,9 +1827,7 @@ static PyObject *format_hw_info(uint32_t intcache_sz) {
     char info[320];
     snprintf(info, sizeof(info), "%s [Turbo/v6.3/%s/Pool=%d intcache=%u]",
              brand,
-#if HAVE_AVX512
-             "AVX-512",
-#elif HAVE_AVX2
+#if HAVE_AVX2
              "AVX2",
 #else
              "Scalar",

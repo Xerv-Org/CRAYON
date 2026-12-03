@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "xerv-crayon"
 version = "6.0.0"
-description = "High-Throughput BYOV Tokenizer Engine (AVX2/AVX-512, CUDA, ROCm) with vLLM & SGLang Compatibility"
+description = "High-Throughput BYOV Tokenizer Engine (Pure AVX2) with vLLM & SGLang Compatibility"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -29,8 +29,6 @@ where = ["src"]
 "crayon" = [
     "c_ext/*.c",
     "c_ext/*.cpp",
-    "c_ext/*.cu",
-    "c_ext/*.hip"
 ]
 
 [tool.pytest.ini_options]

@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Un
 
 import numpy as np
 
-from .c_ext import get_turbo_backend, is_cuda_available, is_rocm_available
+from .c_ext import get_turbo_backend
 from .compiler import (
     DEFAULT_MAX_LENGTH,
     LoadedVocabulary,
@@ -52,7 +52,7 @@ class CrayonTokenizer:
         chat_template: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
-        if device not in ("auto", "cpu", "cuda", "rocm"):
+        if device not in ("auto", "cpu"):
             raise ValueError(f"Invalid device: {device!r}")
 
         self._lock = threading.RLock()
@@ -61,9 +61,8 @@ class CrayonTokenizer:
             raise ImportError("crayon_turbo native extension is not available")
         self._turbo = turbo_mod.Engine() if hasattr(turbo_mod, "Engine") else turbo_mod
 
-        self._gpu_backend: Optional[Any] = None
         self._requested_device = device
-        self.device = self._resolve_device(device)
+        self.device = "cpu"
         self._vocab_state: Optional[LoadedVocabulary] = None
         self._loaded = False
 
@@ -112,29 +111,6 @@ class CrayonTokenizer:
         if chat_template is not None:
             self.chat_template = chat_template
 
-    def _resolve_device(self, requested: str) -> str:
-        env = os.environ.get("CRAYON_DEVICE", "").strip().lower()
-        if requested == "auto" and env in ("cpu", "cuda", "rocm"):
-            requested = env
-        if requested == "cuda" or (requested == "auto" and is_cuda_available()):
-            try:
-                from .c_ext import crayon_cuda
-                _ = crayon_cuda.get_hardware_info()
-                self._gpu_backend = crayon_cuda
-                return "cuda"
-            except Exception:
-                pass
-        if requested == "rocm" or (requested == "auto" and is_rocm_available()):
-            try:
-                from .c_ext import crayon_rocm
-                _ = crayon_rocm.get_hardware_info()
-                self._gpu_backend = crayon_rocm
-                return "rocm"
-            except Exception:
-                pass
-        self._gpu_backend = None
-        return "cpu"
-
     @classmethod
     def from_pretrained(
         cls,
@@ -162,10 +138,6 @@ class CrayonTokenizer:
                 self._vocab_state.close()
 
             self._turbo.load_dat(loaded.dat_buffer, loaded.unk_token_id)
-            if self.device == "cuda" and self._gpu_backend is not None:
-                self._gpu_backend.load_gpu(bytes(loaded.dat_buffer))
-            elif self.device == "rocm" and self._gpu_backend is not None:
-                self._gpu_backend.load_rocm(bytes(loaded.dat_buffer))
 
             self._vocab_state = loaded
             self._id_to_token = loaded.id_to_token
@@ -322,12 +294,6 @@ class CrayonTokenizer:
 
     def _encode_raw_list(self, text: str) -> List[int]:
         self._require_loaded()
-        if self.device == "cuda" and self._gpu_backend is not None:
-            ret = self._gpu_backend.tokenize_batch_gpu([text])
-            res = ret[0] if isinstance(ret, tuple) else ret
-            return list(res[0])
-        if self.device == "rocm" and self._gpu_backend is not None:
-            return list(self._gpu_backend.tokenize_batch_rocm([text])[0])
         return self._turbo.tokenize_to_list(text)
 
     def build_inputs_with_special_tokens(

@@ -2,5 +2,5 @@ include pyproject.toml
 include setup.py
 include README.md
 include LICENSE
-recursive-include src/crayon *.py *.c *.cpp *.cu *.hip
+recursive-include src/crayon *.py *.c *.cpp
 global-exclude *.pyc __pycache__

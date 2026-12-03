@@ -1,4 +1,4 @@
-"""Native C/C++/CUDA/ROCm extension loaders for CRAYON."""
+"""Native C/C++ AVX2 extension loaders for CRAYON."""
 
 from __future__ import annotations
 
@@ -11,14 +11,6 @@ _turbo_error: Optional[str] = None
 _compiler_module: Optional[object] = None
 _compiler_checked = False
 _compiler_error: Optional[str] = None
-
-_cuda_module: Optional[object] = None
-_cuda_checked = False
-_cuda_error: Optional[str] = None
-
-_rocm_module: Optional[object] = None
-_rocm_checked = False
-_rocm_error: Optional[str] = None
 
 
 def get_turbo_backend() -> Optional[object]:
@@ -71,53 +63,13 @@ def get_compiler_error() -> Optional[str]:
     return _compiler_error
 
 
-def is_cuda_available() -> bool:
-    global _cuda_checked, _cuda_module, _cuda_error
-    if _cuda_checked:
-        return _cuda_module is not None
-    _cuda_checked = True
-    try:
-        from . import crayon_cuda as mod
-        _ = mod.get_hardware_info()
-        _cuda_module = mod
-        return True
-    except Exception as exc:
-        _cuda_error = str(exc)
-        return False
-
-
-def is_rocm_available() -> bool:
-    global _rocm_checked, _rocm_module, _rocm_error
-    if _rocm_checked:
-        return _rocm_module is not None
-    _rocm_checked = True
-    try:
-        from . import crayon_rocm as mod
-        info = mod.get_hardware_info()
-        if isinstance(info, str) and "Device Not Found" in info:
-            _rocm_error = info
-            return False
-        _rocm_module = mod
-        return True
-    except Exception as exc:
-        _rocm_error = str(exc)
-        return False
-
-
 def get_available_backends() -> Tuple[str, ...]:
-    backends = []
-    if is_turbo_available():
-        backends.append("cpu")
-    if is_cuda_available():
-        backends.append("cuda")
-    if is_rocm_available():
-        backends.append("rocm")
-    return tuple(backends)
+    return ("cpu",) if is_turbo_available() else ()
 
 
 def get_backend_info() -> dict:
     turbo = get_turbo_backend()
-    info = {
+    return {
         "cpu": {
             "available": turbo is not None,
             "hardware": turbo.get_hardware_info() if turbo is not None else None,
@@ -127,18 +79,7 @@ def get_backend_info() -> dict:
             "available": is_compiler_available(),
             "error": _compiler_error,
         },
-        "cuda": {
-            "available": is_cuda_available(),
-            "hardware": _cuda_module.get_hardware_info() if _cuda_module else None,
-            "error": _cuda_error,
-        },
-        "rocm": {
-            "available": is_rocm_available(),
-            "hardware": _rocm_module.get_hardware_info() if _rocm_module else None,
-            "error": _rocm_error,
-        },
     }
-    return info
 
 
 class _ModuleProxy:
@@ -164,8 +105,6 @@ __all__ = [
     "get_compiler_backend",
     "is_compiler_available",
     "get_compiler_error",
-    "is_cuda_available",
-    "is_rocm_available",
     "get_available_backends",
     "get_backend_info",
 ]
