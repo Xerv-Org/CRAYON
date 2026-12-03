@@ -836,7 +836,7 @@ FORCE_INLINE size_t tokenize_core(const TurboState * restrict st, const uint8_t 
     while (pos < len) {
         uint8_t c0 = text[pos];
 #if HAVE_AVX2
-        if (!phrase_active && LIKELY(pos + 32 <= len)) {
+        if (!phrase_active && (len <= 131072 || c0 == '\n' || c0 == '"') && LIKELY(pos + 32 <= len)) {
         probe_phrase:;
             if (LIKELY(pos + 32 <= len)) {
                 uint32_t ph = hash_phrase16(text + pos) & PHRASE_MASK;
