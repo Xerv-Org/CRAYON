@@ -20,6 +20,9 @@
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
+  #include <malloc.h>
+  static inline void *crayon_aligned_alloc(size_t align, size_t sz) { return _aligned_malloc(sz, align); }
+  static inline void  crayon_aligned_free(void *ptr) { _aligned_free(ptr); }
   typedef CRITICAL_SECTION CrayonMutex;
   #define CRAYON_MUTEX_INIT(m)   InitializeCriticalSection(m)
   #define CRAYON_MUTEX_LOCK(m)   EnterCriticalSection(m)
@@ -31,6 +34,11 @@
   static inline void crayon_sem_wait(CrayonSem *s) { WaitForSingleObject(*s, INFINITE); }
   static inline void crayon_sem_destroy(CrayonSem *s) { if (*s) { CloseHandle(*s); *s = NULL; } }
 #else
+  static inline void *crayon_aligned_alloc(size_t align, size_t sz) {
+      void *ptr = NULL;
+      return (posix_memalign(&ptr, align, sz) == 0) ? ptr : NULL;
+  }
+  static inline void  crayon_aligned_free(void *ptr) { free(ptr); }
   #include <pthread.h>
   #include <sched.h>
   #include <unistd.h>
@@ -560,10 +568,12 @@ static WorkerCache *g_wcache[MAX_WORKERS + 1];
 static WorkerCache *_get_worker_cache(int idx) {
     WorkerCache *wc = g_wcache[idx];
     if (UNLIKELY(!wc)) {
-        if (posix_memalign((void **)&wc, 64, sizeof(WorkerCache)) != 0) return NULL;
+        wc = (WorkerCache *)crayon_aligned_alloc(64, sizeof(WorkerCache));
+        if (!wc) return NULL;
         memset(wc, 0, sizeof(WorkerCache));
-        if (posix_memalign((void **)&wc->l2, 64, L2_TOTAL * sizeof(WCEntry)) != 0) {
-            free(wc);
+        wc->l2 = (WCEntry *)crayon_aligned_alloc(64, L2_TOTAL * sizeof(WCEntry));
+        if (!wc->l2) {
+            crayon_aligned_free(wc);
             return NULL;
         }
         memset(wc->l2, 0, L2_TOTAL * sizeof(WCEntry));
@@ -1042,8 +1052,8 @@ static void _stop_pool(void) {
         for (int i = 0; i <= MAX_WORKERS; ++i) {
             if (g_wcache[i]) {
                 tb_free(&g_wcache[i]->out);
-                free(g_wcache[i]->l2);
-                free(g_wcache[i]);
+                crayon_aligned_free(g_wcache[i]->l2);
+                crayon_aligned_free(g_wcache[i]);
                 g_wcache[i] = NULL;
             }
         }
@@ -1106,7 +1116,6 @@ static void _start_pool(void) {
         g_num_workers++;
     }
     g_pool_started = 1;
-    Py_AtExit(_stop_pool);
 }
 
 static void _dispatch_pool(int kind, int n_workers) {
@@ -1692,6 +1701,7 @@ PyMODINIT_FUNC PyInit_crayon_turbo(void) {
     import_array();
     if (PyType_Ready(&TurboEngineType) < 0) return NULL;
     PyObject *m = PyModule_Create(&moduledef);
+    if (m) Py_AtExit(_stop_pool);
     if (!m) return NULL;
     Py_INCREF(&TurboEngineType);
     if (PyModule_AddObject(m, "Engine", (PyObject *)&TurboEngineType) < 0) {
