@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v2.19.1
+        uses: pypa/cibuildwheel@v2.22.0
         env:
           # 1. Python Version Control
           # Limit to Python 3.12+ as per project specifications
@@ -42,7 +42,8 @@ jobs:
           # 4. Quality Assurance
           # Run the test suite against the installed wheel.
           # We 'cd' into tests to ensure it doesn't import from 'src' locally.
-          CIBW_TEST_COMMAND: cd {project}/tests && python -m unittest discover .
+          CIBW_TEST_REQUIRES: pytest
+          CIBW_TEST_COMMAND: pytest {project}/tests -v
 
       - uses: actions/upload-artifact@v4
         with:

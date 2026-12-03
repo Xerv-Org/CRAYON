@@ -29,7 +29,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest setuptools wheel build
+          pip install pytest setuptools wheel build numpy
           
       - name: Compile Crayon (CPU Mode)
         run: |
@@ -93,7 +93,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y python3 python3-pip python3-venv python3-dev git
-          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install --upgrade pip setuptools wheel numpy
           
       - name: Install PyTorch (CUDA)
         run: |
@@ -137,7 +137,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y python3 python3-pip python3-venv python3-dev git
-          python3 -m pip install --upgrade pip setuptools wheel
+          python3 -m pip install --upgrade pip setuptools wheel numpy
           
       - name: Verify ROCm Installation
         run: |
@@ -184,7 +184,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest setuptools wheel build
+          pip install pytest setuptools wheel build numpy
           
       - name: Compile Crayon (Windows CPU)
         run: |
@@ -218,7 +218,7 @@ jobs:
           
       - name: Install Crayon
         run: |
-          pip install --upgrade pip setuptools wheel
+          pip install --upgrade pip setuptools wheel numpy
           pip install -v . --no-build-isolation
           
       - name: Run Trainer Benchmark
