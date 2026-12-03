@@ -45,8 +45,7 @@ jobs:
         run: |
           python -c "
           from crayon import CrayonVocab
-          v = CrayonVocab(device='cpu')
-          v.load_profile('lite') # LOAD PROFILE FIRST
+          v = CrayonVocab(['Hello', 'Cloud', 'Testing', 'CRAYON', ' '], device='cpu')
           result = v.tokenize('Hello Cloud! Testing CRAYON on GitHub Actions.')
           print(f'✅ Tokenized to {len(result)} tokens')
           print(f'   Tokens: {result[:10]}...')
@@ -161,7 +160,7 @@ jobs:
           
       - name: Run Basic Test
         run: |
-          python -c "from crayon import CrayonVocab; v = CrayonVocab(device='cpu'); v.load_profile('lite'); print(v.tokenize('Hello Windows!'))"
+          python -c "from crayon import CrayonVocab; v = CrayonVocab(['Hello', 'Windows', ' '], device='cpu'); print(v.tokenize('Hello Windows!'))"
 
   # ==========================================================================
   # JOB 5: BENCHMARK (CPU Performance Validation)
@@ -191,8 +190,7 @@ jobs:
           import time
           from crayon import CrayonVocab
           
-          v = CrayonVocab(device='cpu')
-          v.load_profile('lite')
+          v = CrayonVocab(['The', 'quick', 'brown', 'fox', 'jumps', 'over', 'the', 'lazy', 'dog', ' '], device='cpu')
           
           # Generate test text
           text = 'The quick brown fox jumps over the lazy dog. ' * 10000

@@ -1058,7 +1058,14 @@ static void _stop_pool(void) {
             }
         }
     }
-    state_release(&g_default_state);
+    _free_intcache(&g_default_state);
+    free(g_default_state.nodes);
+    g_default_state.nodes = NULL;
+    free(g_default_state.root2);
+    g_default_state.root2 = NULL;
+    g_default_state.buf_owner = NULL;
+    g_default_state.pybuf_held = 0;
+    g_default_state.size = 0;
 }
 
 #ifdef _WIN32
