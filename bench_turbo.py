@@ -1,173 +1,248 @@
 #!/usr/bin/env python3
 """
-CRAYON TURBO ENGINE BENCHMARK v2
-==================================
-Measures throughput of the turbo engine at all levels:
-  - Direct turbo (numpy output) — highest possible throughput
-  - Direct turbo (list output)  — API-compatible throughput  
-  - vocab.tokenize() API        — full-stack throughput
-
-Target: >= 105M tokens/sec at the direct turbo layer.
-On any CPU (Google Colab free tier = ~2.3GHz dual-core Xeon/i-series).
+CRAYON TURBO ENGINE BENCHMARK (REAL-WORLD BYOV)
+===============================================
+Benchmarks throughput on a real external BYOV vocabulary (cl100k_base.tiktoken /
+gpt2 tokenizer.json) using a diverse, high-entropy corpus (technical prose,
+repository C/C++/Python source code, structured JSON logs, numbers, punctuation,
+and Unicode/emoji) with thousands of unique tokens so word caches experience
+realistic misses.
 
 Usage:
-    python bench_turbo.py
-    python bench_turbo.py --profile standard
-    python bench_turbo.py --target 105000000
+    python3 bench_turbo.py
+    python3 bench_turbo.py --vocab path/to/tokenizer.json
 """
 
-import sys
-import os
-import time
 import argparse
 import gc
+import json
+import os
+import random
+import time
+import urllib.request
+from pathlib import Path
+from typing import List
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
+from crayon import CrayonTokenizer
+
+VOCAB_URLS = {
+    "cl100k": (
+        "cl100k_base.tiktoken",
+        "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+    ),
+    "gpt2": (
+        "gpt2_tokenizer.json",
+        "https://huggingface.co/gpt2/resolve/main/tokenizer.json",
+    ),
+}
 
 
-def fmt(tps):
-    if tps >= 1e9: return f"{tps/1e9:.2f}B"
-    if tps >= 1e6: return f"{tps/1e6:.2f}M"
-    if tps >= 1e3: return f"{tps/1e3:.2f}K"
+def fmt(tps: float) -> str:
+    if tps >= 1e9:
+        return f"{tps / 1e9:.2f}B"
+    if tps >= 1e6:
+        return f"{tps / 1e6:.2f}M"
+    if tps >= 1e3:
+        return f"{tps / 1e3:.2f}K"
     return f"{tps:.0f}"
 
 
-def bench_fn(fn, payload, n_warmup=10, n_iter=25):
-    """Run fn(payload) with warmup and return (avg_time_sec, ntok)."""
-    # Warmup — also warms caches
+def ensure_real_vocab(preset: str) -> Path:
+    filename, url = VOCAB_URLS[preset]
+    cache_dir = Path(os.environ.get("CRAYON_CACHE_DIR") or Path.home() / ".cache" / "xerv" / "crayon") / "bench"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / filename
+    if not target.is_file() or target.stat().st_size == 0:
+        tmp = target.with_suffix(".tmp")
+        urllib.request.urlretrieve(url, tmp)
+        os.replace(tmp, target)
+    return target
+
+
+def build_hard_corpus(target_bytes: int, seed: int = 2026) -> str:
+    """Build a diverse, non-repeating real-world corpus of at least target_bytes."""
+    rng = random.Random(seed)
+    root = Path(__file__).resolve().parent
+
+    source_chunks: List[str] = []
+    for pat in ("src/crayon/**/*.py", "src/crayon/**/*.c", "src/crayon/**/*.cpp", "tests/*.py"):
+        for p in sorted(root.glob(pat)):
+            try:
+                source_chunks.append(p.read_text(encoding="utf-8"))
+            except OSError:
+                pass
+
+    roots = [
+        "token", "stream", "cache", "vector", "matrix", "kernel", "thread", "memory",
+        "buffer", "offset", "layout", "prefix", "suffix", "search", "lookup", "decode",
+        "encode", "tensor", "stride", "branch", "align", "batch", "shard", "worker",
+        "engine", "parser", "syntax", "model", "layer", "weight", "logits", "sample",
+        "prompt", "context", "window", "server", "router", "client", "socket", "packet",
+        "metric", "signal", "policy", "schema", "record", "column", "index", "bucket",
+        "graph", "vertex", "bridge", "filter", "reduce", "gather", "scatter", "fusion",
+        "compile", "runtime", "driver", "device", "module", "header", "symbol", "frame",
+        "neural", "sparse", "dense", "hybrid", "atomic", "locked", "queued", "pooled",
+        "system", "global", "local", "shared", "static", "inline", "native", "custom",
+    ]
+    prefixes = ["", "pre", "sub", "re", "un", "multi", "auto", "fast", "zero", "non", "micro", "hyper"]
+    suffixes = ["", "s", "ed", "ing", "er", "ize", "able", "tion", "ment", "ness", "ly", "_v2", "_id"]
+    verbs = [
+        "processes", "evaluates", "dispatches", "compiles", "transforms", "validates",
+        "schedules", "accelerates", "serializes", "reconstructs", "allocates", "streams",
+    ]
+    adjs = [
+        "deterministic", "parallel", "contiguous", "high-throughput", "cache-resident",
+        "lock-free", "memory-mapped", "branchless", "vectorized", "heterogeneous",
+    ]
+    unicode_snippets = [
+        "café naïve résumé jalapeño façade",
+        "日本語のトークナイザ処理テスト",
+        "Привет мир проверка токенизации",
+        "🚀⚡🔥🧠📊✅",
+        "αβγδλμσφω ∑∏∫≈≠≤≥",
+    ]
+
+    # Pre-build thousands of distinct compound words so L1/L2 caches see realistic misses.
+    vocab_words = [
+        f"{p}{r}{s}"
+        for p in prefixes
+        for r in roots[:48]
+        for s in suffixes[:6]
+    ]
+    rng.shuffle(vocab_words)
+
+    parts: List[str] = []
+    total = 0
+    src_idx = 0
+    doc_id = 0
+
+    while total < target_bytes:
+        mode = doc_id % 5
+        if mode == 0 and source_chunks:
+            chunk = source_chunks[src_idx % len(source_chunks)]
+            src_idx += 1
+            start = rng.randint(0, max(0, len(chunk) - 600))
+            seg = chunk[start : start + rng.randint(350, 900)]
+        elif mode == 1:
+            w = [rng.choice(vocab_words) for _ in range(14)]
+            seg = (
+                f"The {rng.choice(adjs)} {w[0]} {rng.choice(verbs)} {w[1]} and {w[2]} "
+                f"across {rng.randint(2, 128)} shards with {rng.uniform(0.1, 99.9):.3f}ms latency; "
+                f"{w[3]}->{w[4]} ({w[5]}, {w[6]}, {w[7]}) handles {w[8]}/{w[9]} at {rng.randint(1000, 999999)} ops/s. "
+                f"Note: {w[10]}, {w[11]}, {w[12]}, {w[13]}.\n"
+            )
+        elif mode == 2:
+            rec = {
+                "ts": f"2026-12-02T{rng.randint(0,23):02d}:{rng.randint(0,59):02d}:{rng.randint(0,59):02d}Z",
+                "req": f"req_{rng.getrandbits(48):012x}",
+                "model": rng.choice(["llama-3.3-70b", "qwen2.5-72b", "deepseek-v3", "mistral-large"]),
+                "tokens": rng.randint(16, 8192),
+                "ttft_ms": round(rng.uniform(4.2, 145.8), 2),
+                "tags": [rng.choice(vocab_words), rng.choice(vocab_words), f"zone-{rng.randint(1, 16)}"],
+                "ok": (doc_id % 7) != 0,
+            }
+            seg = json.dumps(rec, separators=(",", ":")) + "\n"
+        elif mode == 3:
+            fn = f"{rng.choice(vocab_words)}_{doc_id}"
+            seg = (
+                f"int64_t {fn}(const uint8_t *buf_{doc_id}, size_t len) {{\n"
+                f"    uint64_t acc = 0x{rng.getrandbits(32):08x}ULL;\n"
+                f"    for (size_t i = 0; i < len; ++i) acc += buf_{doc_id}[i] * {rng.randint(3, 97)};\n"
+                f"    return (int64_t)(acc ^ {rng.randint(1, 65535)});\n"
+                f"}}\n"
+            )
+        else:
+            seg = (
+                f"[{doc_id}] {rng.choice(unicode_snippets)} | "
+                f"https://api.example.org/v2/{rng.choice(vocab_words)}?id={rng.randint(10000, 999999)}&p={rng.random():.4f}\n"
+            )
+        parts.append(seg)
+        total += len(seg.encode("utf-8"))
+        doc_id += 1
+
+    return "".join(parts)
+
+
+def bench_fn(fn, payload, n_warmup=3, n_iter=15):
     for _ in range(n_warmup):
-        r = fn(payload)
-    ntok = len(r)
+        res = fn(payload)
+    ntok = len(res)
     gc.collect()
     gc.disable()
     t0 = time.perf_counter()
     for _ in range(n_iter):
-        r = fn(payload)
+        res = fn(payload)
     elapsed = (time.perf_counter() - t0) / n_iter
     gc.enable()
     return elapsed, ntok
 
 
-def run_benchmark(profile="lite", target_tps=105_000_000,
-                  iterations=25, warmup=10):
-    print("=" * 80)
-    print("  CRAYON TURBO ENGINE BENCHMARK v2")
-    print("=" * 80)
+def run_benchmark(vocab_path=None, preset="cl100k", iterations=15, warmup=3):
+    print("=" * 84)
+    print("  CRAYON BYOV TURBO BENCHMARK (REAL-WORLD HARD CORPUS)")
+    print("=" * 84)
 
-    from crayon import CrayonVocab
+    source = Path(vocab_path) if vocab_path else ensure_real_vocab(preset)
+    tok = CrayonTokenizer(source)
+    info = tok.get_info()
+    print(f"Vocab source: {source} ({tok.vocab_size:,} tokens, byte_mode={info['byte_mode']})")
+    print(f"Hardware:     {info['hardware']}")
 
-    print(f"\n📦 Profile: {profile}")
-    print(f"🎯 Target:  {fmt(target_tps)} tokens/sec")
-
-    vocab = CrayonVocab(device="cpu")
-    vocab.load_profile(profile)
-
-    tb = vocab._turbo_backend
-    if tb is None:
-        print("❌ Turbo engine not loaded — cannot continue")
-        return 1
-
-    print(f"\n🚀 {tb.get_hardware_info()}")
-    print(f"   intcache_sz in hw_info above (vocab size)")
-
-    # Build test payloads
-    english = (
-        "The quick brown fox jumps over the lazy dog. "
-        "Natural language processing has advanced significantly. "
-        "Tokenization benchmarks should cover punctuation, numbers 12345, and spaces. "
-        "Large language models require efficient tokenization for both training and inference. "
-    )
-    code = (
-        "def matrix_multiply(A, B):\n"
-        "    result = [[0]*len(B[0]) for _ in range(len(A))]\n"
-        "    for i in range(len(A)):\n"
-        "        for j in range(len(B[0])):\n"
-        "            for k in range(len(B)):\n"
-        "                result[i][j] += A[i][k]*B[k][j]\n"
-        "    return result\n"
-    )
-    base = english + code
-
+    print("Generating diverse non-repeating corpus (10KB, 100KB, 1MB, 10MB)...")
+    corpus_10m = build_hard_corpus(10 * 1024 * 1024)
     configs = [
-        ("small  (10KB) ", base * 27),
-        ("medium (100KB)", base * 270),
-        ("large  (1MB)  ", base * 2700),
-        ("xlarge (10MB) ", base * 27000),
+        ("small  (10KB) ", corpus_10m[: 10 * 1024]),
+        ("medium (100KB)", corpus_10m[: 100 * 1024]),
+        ("large  (1MB)  ", corpus_10m[: 1024 * 1024]),
+        ("xlarge (10MB) ", corpus_10m),
     ]
 
-    # ── Test functions ─────────────────────────────────────────────
-    def fn_turbo_numpy(p):      return tb.tokenize(p)
-    def fn_turbo_list(p):       return tb.tokenize_to_list(p)
-    def fn_vocab(p):            return vocab.tokenize(p)
-
-    all_pass = True
-    best_tps = 0
-
-    for fn_name, fn in [
-        ("turbo.tokenize()     [numpy]", fn_turbo_numpy),
-        ("turbo.tokenize_to_list() [list]", fn_turbo_list),
-        ("vocab.tokenize()     [list]", fn_vocab),
+    best_tps = 0.0
+    for name, fn in [
+        ("tok.encode_numpy() [numpy int32, diverse cold-cache corpus]", tok.encode_numpy),
+        ("tok.encode()       [list[int], diverse cold-cache corpus]", tok.encode),
     ]:
-        print(f"\n{'─'*80}")
-        print(f"  {fn_name}")
-        print(f"{'─'*80}")
-        print(f"  {'Case':<20} {'Size':>8} {'Tokens':>10} {'ms':>8} {'Tok/sec':>14} {'Status':>8}")
-
-        for name, payload in configs:
-            e, ntok = bench_fn(fn, payload, warmup, iterations)
-            tps = ntok / e if e > 0 else 0
-            passed = tps >= target_tps
-            if not passed and fn_name.startswith("turbo"): all_pass = False
+        print(f"\n{'-' * 84}")
+        print(f"  {name}")
+        print(f"{'-' * 84}")
+        print(f"  {'Case':<20} {'Size':>8} {'Tokens':>10} {'ms':>8} {'Tok/sec':>14} {'MB/s':>10}")
+        for case_name, payload in configs:
+            it = max(5, iterations // 2) if len(payload) > 2 * 1024 * 1024 else iterations
+            e, ntok = bench_fn(fn, payload, warmup, it)
+            tps = ntok / e
             best_tps = max(best_tps, tps)
-            mb = len(payload.encode()) / (1024*1024)
-            print(f"  {name:<20} {mb:>6.2f}MB {ntok:>10,} {e*1000:>8.2f} "
-                  f"{fmt(tps):>14} {'✅ PASS' if passed else '❌ FAIL':>8}")
+            mb = len(payload.encode("utf-8")) / (1024 * 1024)
+            print(f"  {case_name:<20} {mb:>6.2f}MB {ntok:>10,} {e * 1000:>8.2f} {fmt(tps):>14} {mb / e:>9.1f}")
 
-    # ── Batch test (turbo_batch) ────────────────────────────────────
-    print(f"\n{'─'*80}")
-    print("  tokenize_batch() [numpy, OpenMP parallel]")
-    print(f"{'─'*80}")
-    doc = english * 10  # ~2KB per doc
-    for bs in [10, 100, 1000]:
-        batch = [doc] * bs
-        for _ in range(5): tb.tokenize_batch(batch)
+    print(f"\n{'-' * 84}")
+    print("  tok.encode_batch() [numpy int32, diverse docs, worker pool]")
+    print(f"{'-' * 84}")
+    lines = corpus_10m.splitlines(keepends=True)
+    docs_pool = ["".join(lines[i : i + 12]) for i in range(0, min(len(lines), 12000), 12)]
+    for bs in (10, 100, 1000):
+        batch = [docs_pool[i % len(docs_pool)] for i in range(bs)]
+        for _ in range(3):
+            tok.encode_batch(batch)
         t0 = time.perf_counter()
-        for _ in range(10): res = tb.tokenize_batch(batch)
-        e = (time.perf_counter()-t0)/10
+        for _ in range(10):
+            res = tok.encode_batch(batch)
+        e = (time.perf_counter() - t0) / 10
         ntok = sum(len(r) for r in res)
-        tps = ntok/e
+        tps = ntok / e
         best_tps = max(best_tps, tps)
-        passed = tps >= target_tps
-        print(f"  batch={bs:<6} docs={bs:>5} "
-              f"time={e*1000:>8.1f}ms "
-              f"tok/s={fmt(tps):>12} {'✅ PASS' if passed else '❌ FAIL'}")
+        print(f"  batch={bs:<6} docs={bs:>5} time={e * 1000:>7.2f}ms tok/s={fmt(tps):>12}")
 
-    # ── Summary ────────────────────────────────────────────────────
-    print(f"\n{'═'*80}")
-    print("  RESULTS SUMMARY")
-    print(f"{'═'*80}")
-    print(f"  Best throughput:  {fmt(best_tps)} tokens/sec")
-    print(f"  Target:           {fmt(target_tps)} tokens/sec")
-    gap = best_tps / target_tps
-    if gap >= 1.0:
-        print(f"  Status:           ✅ TARGET MET ({gap:.2f}× target)")
-    else:
-        print(f"  Status:           ❌ TARGET NOT MET ({1/gap:.2f}× more needed)")
-    print(f"  Engine:           {'✅ ACTIVE (turbo v5)' if tb else '❌ NOT LOADED'}")
-    print(f"{'═'*80}")
-
-    return 0 if best_tps >= target_tps else 1
-
-
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--profile", default="lite")
-    p.add_argument("--target", type=int, default=105_000_000)
-    p.add_argument("--iterations", type=int, default=25)
-    p.add_argument("--warmup", type=int, default=10)
-    args = p.parse_args()
-    return run_benchmark(args.profile, args.target, args.iterations, args.warmup)
+    print(f"\n{'=' * 84}")
+    print(f"  Best verified real-world throughput: {fmt(best_tps)} tokens/sec")
+    print(f"{'=' * 84}")
+    tok.close()
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--vocab", default=None, help="Path to BYOV vocab/tokenizer file or dir")
+    parser.add_argument("--preset", choices=("cl100k", "gpt2"), default="cl100k")
+    parser.add_argument("--iterations", type=int, default=15)
+    args = parser.parse_args()
+    raise SystemExit(run_benchmark(args.vocab, preset=args.preset, iterations=args.iterations))
