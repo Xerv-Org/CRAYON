@@ -30,9 +30,7 @@ where = ["src"]
     "c_ext/*.c",
     "c_ext/*.cpp",
     "c_ext/*.cu",
-    "c_ext/*.hip",
-    "c_ext/*.so",
-    "c_ext/*.pyd"
+    "c_ext/*.hip"
 ]
 
 [tool.pytest.ini_options]
