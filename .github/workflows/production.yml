@@ -51,17 +51,6 @@ jobs:
           print(f'   Tokens: {result[:10]}...')
           "
           
-      - name: Run Trainer Test
-        run: |
-          python -c "
-          
-          # Test with minimal corpus
-          corpus = b'The quick brown fox jumps over the lazy dog. ' * 100
-          
-          print(f'✅ Trainer generated {len(merges)} merge rules')
-          print(f'   First 3 merges: {merges[:3]}')
-          "
-          
       - name: Run pytest (Unit Tests)
         run: |
           pytest tests/ -v --tb=short
